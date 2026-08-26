@@ -36,9 +36,8 @@ type initTokenFunc = func() ([]byte, krbtypes.EncryptionKey, error)
 // connection wrapped so every later message is framed and, if a security layer
 // was negotiated, wrapped.
 func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]byte, krbtypes.EncryptionKey, error), allowed byte) (*Conn, error) {
-	// The negotiation has no request/response structure for the deadline
-	// logic in call() to piggyback on, so bound it here: without this a
-	// server that stops answering mid-handshake hangs the caller forever.
+	// Bound it here: a server that stops answering mid-handshake would
+	// otherwise hang the caller forever.
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return nil, fmt.Errorf("thriftsasl: SASL deadline: %w", err)
 	}
@@ -56,10 +55,8 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 	}
 	step("sent START mechanism=%s", mechanism)
 
-	// GSSAPI is client-speaks-first: send the AP_REQ immediately instead of
-	// waiting for an empty challenge. Servers that DO challenge first still
-	// work — the token is read positionally either way — but Hive's server
-	// transport never challenges, and waiting there deadlocks both ends.
+	// GSSAPI is client-speaks-first: send the AP_REQ immediately. Hive's
+	// server transport never challenges, so waiting deadlocks both ends.
 	token, key, err := initToken()
 	if err != nil {
 		return nil, fmt.Errorf("thriftsasl: SASL ticket: %w", err)
@@ -83,9 +80,8 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 			return nil, fmt.Errorf("thriftsasl: SASL rejected by the server: %s",
 				strings.TrimSpace(string(payload)))
 		case saslStatusComplete:
-			// Some servers prove their identity with a final wrapped token;
-			// others send an empty COMPLETE. Verify when we can, tolerate the
-			// rest — the acceptor already authenticated us either way.
+			// Some servers prove identity with a final wrapped token, others
+			// send an empty COMPLETE. Verify when possible, tolerate the rest.
 			if len(payload) > 0 && sessionKey != nil {
 				if err := verifyAcceptorToken(payload, *sessionKey); err != nil {
 					return nil, err
@@ -96,19 +92,17 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 		case saslStatusOK:
 			switch {
 			case len(payload) == 0:
-				// Bare OK = a challenge-first server asking for our token;
-				// we have already sent it, so acknowledge and keep reading.
+				// A challenge-first server asking for our token; already sent,
+				// so acknowledge and keep reading.
 				if err := writeSaslMessage(conn, saslStatusOK, nil); err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL response: %w", err)
 				}
 				step("sent OK empty (challenge answered)")
 
 			case isWrapToken(payload):
-				// The SASL security-layer negotiation: the server wraps its
-				// proposed buffer/QOP bits in a WrapToken, and the client must
-				// answer with COMPLETE carrying its own wrapped choice. This
-				// is where plain context establishment ends and TSasl's last
-				// leg begins.
+				// Security-layer negotiation: the server wraps its proposed
+				// buffer/QOP bits, and the client answers with COMPLETE
+				// carrying its own wrapped choice.
 				answer, err := negotiateSecurityLayer(*sessionKey, payload, &layer, &peerMaxBuf, allowed)
 				if err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL security layer: %w", err)
@@ -119,13 +113,10 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				step("sent COMPLETE wrapped layer choice len=%d", len(answer))
 
 			default:
-				// An acceptor proof (AP_REP). RFC 2222 §7.2.1: even when the
-				// mechanism produces no further token — the Kerberos context
-				// is established the moment the proof verifies — the client
-				// MUST send an OK with a zero-length payload. The server
-				// blocks on that message before proposing the security layer;
-				// skipping it deadlocks both ends deterministically. Java's
-				// GssKrb5Client sends it explicitly.
+				// An acceptor proof (AP_REP). RFC 2222 §7.2.1 requires an OK
+				// with a zero-length payload even though the mechanism
+				// produces no further token. The server blocks on it before
+				// proposing the security layer.
 				if err := writeSaslMessage(conn, saslStatusOK, nil); err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL response: %w", err)
 				}
@@ -138,8 +129,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 	return nil, errors.New("thriftsasl: SASL negotiation did not complete")
 }
 
-// SASL security layers, RFC 4752 §3.1. These are the values Hadoop's
-// hadoop.rpc.protection maps onto: authentication, integrity, privacy.
+// SASL security layers, RFC 4752 §3.1, which hadoop.rpc.protection maps onto.
 const (
 	layerNone      byte = 0x01 // authentication only
 	layerIntegrity byte = 0x02 // auth-int: every message carries a MIC
@@ -147,12 +137,10 @@ const (
 )
 
 // ErrQOPUnsupported reports that the server requires a protection level this
-// client cannot speak. Callers can distinguish it from a credential failure,
-// which needs a completely different fix.
+// client cannot speak. Distinct from a credential failure.
 var ErrQOPUnsupported = errors.New("unsupported SASL protection level")
 
-// describeLayers names a server's offered bitmask in the vocabulary an operator
-// sees in hadoop.rpc.protection, rather than as a number.
+// describeLayers names an offered bitmask in hadoop.rpc.protection terms.
 func describeLayers(mask byte) string {
 	var names []string
 	if mask&layerNone != 0 {
@@ -170,12 +158,9 @@ func describeLayers(mask byte) string {
 	return strings.Join(names, " or ")
 }
 
-// verifyAcceptorToken checks a server proof wrapped under the session key.
-//
-// A token that does not parse as a WrapToken is ignored rather than fatal:
-// acceptors differ in whether they send AP_REP raw or as a wrap, and failing
-// closed here would break servers whose proof shape we have not seen while the
-// security of the exchange does not depend on verifying it.
+// verifyAcceptorToken checks a server proof wrapped under the session key. A
+// token that does not parse as a WrapToken is ignored: acceptors differ in
+// whether they send AP_REP raw or wrapped.
 func verifyAcceptorToken(payload []byte, sessionKey krbtypes.EncryptionKey) error {
 	var token gssapi.WrapToken
 	if err := token.Unmarshal(payload, true); err != nil {
@@ -218,10 +203,8 @@ func readSaslMessage(conn net.Conn) (byte, []byte, error) {
 	return header[0], payload, nil
 }
 
-// Conn is the post-handshake transport: every message is prefixed with
-// its unsigned big-endian length. It satisfies net.Conn so the existing
-// request/response code is unchanged.
-
+// kerberosInitToken builds the AP_REQ from the logged-in client, resolving
+// _HOST in the SPN against the connection's host.
 func kerberosInitToken(kerberos *krbclient.Client, spnTemplate, host string) func() ([]byte, krbtypes.EncryptionKey, error) {
 	return func() ([]byte, krbtypes.EncryptionKey, error) {
 		spn := stripRealm(replaceSPNHost(spnTemplate, host))
@@ -237,10 +220,8 @@ func kerberosInitToken(kerberos *krbclient.Client, spnTemplate, host string) fun
 	}
 }
 
-// stripRealm removes a trailing @REALM: gokrb5's GetServiceTicket takes the
-// bare service principal and applies the client's own realm, and handing it a
-// pre-realm'd name yields principal@REALM@REALM on the wire, which every KDC
-// rejects as unknown.
+// stripRealm removes a trailing @REALM. GetServiceTicket applies the client's
+// own realm, so a pre-realm'd name yields principal@REALM@REALM.
 func stripRealm(spn string) string {
 	if idx := strings.LastIndex(spn, "@"); idx > 0 {
 		return spn[:idx]
@@ -273,15 +254,13 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 		return nil, fmt.Errorf("server layer token is %d bytes, want 4",
 			len(serverToken.Payload))
 	}
-	// Intersect what the server offers with what the caller permits, so a
-	// client configured for privacy cannot be talked down to authentication by
-	// a server that offers both.
+	// Intersect offered with permitted, so a client configured for privacy
+	// cannot be talked down by a server that offers both.
 	offered := serverToken.Payload[0] & allowed
 
-	// Select the strongest layer both sides can speak. Selecting one the server
-	// did not offer is what produces Java's "No common protection layer between
-	// client and server"; refusing to offer one the operator requires is what
-	// keeps this client off every cluster that sets hadoop.rpc.protection.
+	// Strongest layer both sides can speak. Selecting one the server did not
+	// offer produces Java's "No common protection layer between client and
+	// server".
 	choice := make([]byte, 4)
 	copy(choice, serverToken.Payload) // preserve the server's max-buffer hint
 	switch {
@@ -298,9 +277,8 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 			describeLayers(serverToken.Payload[0]), ErrQOPUnsupported)
 	}
 	*chosenLayer = choice[0]
-	// Bytes 1-3 are the peer's maximum receive buffer, big-endian. It binds
-	// what we may send once a layer is in force; a frame over it is refused
-	// locally rather than sent and rejected with something unhelpful.
+	// Bytes 1-3 are the peer's maximum receive buffer, big-endian. It bounds
+	// what we may send once a layer is in force.
 	if peerMaxBuf != nil && choice[0] != layerNone {
 		*peerMaxBuf = uint32(serverToken.Payload[1])<<16 |
 			uint32(serverToken.Payload[2])<<8 |
@@ -310,10 +288,8 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 	if err != nil {
 		return nil, err
 	}
-	// gokrb5 stamps sequence zero, but the checksum covers the sequence field
-	// and peer implementations track per-direction counters — replaying a
-	// literal zero on every answer reads as a replay attack. Mirror the
-	// server's counter instead.
+	// gokrb5 stamps sequence zero, but the checksum covers that field and
+	// peers track per-direction counters. Mirror the server's counter.
 	token.SndSeqNum = serverToken.SndSeqNum + 1
 	token.CheckSum = nil
 	if err := token.SetCheckSum(sessionKey, keyusage.GSSAPI_INITIATOR_SEAL); err != nil {
@@ -325,12 +301,9 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 // ── RFC 4121 §4.2.4 wrap tokens with confidentiality ──────────────────────
 //
 // gokrb5 builds only the UNSEALED layout — header(16) || plaintext ||
-// checksum — and never sets the Sealed flag. A sealed token is a different
-// shape: the 16-octet header is appended to the plaintext, the whole thing is
-// encrypted, and the result is rotated right by (RRC + EC). Encrypting a
-// payload and posting it into an unsealed token, which is what the surrounding
-// ecosystem tends to do, produces something no Java peer will accept.
+// checksum. A sealed token appends the 16-octet header to the plaintext,
+// encrypts the whole thing, and rotates the result right by (RRC + EC).
 //
-// EC and RRC are emitted as zero — no filler, no rotation, which the spec
-// permits — but a received token is un-rotated by whatever the peer chose,
-// since MIT and Java do not both pick zero.
+// EC filler is emitted when the cipher has a block size, and the ciphertext
+// is rotated right by it; a received token is un-rotated by whatever the peer
+// chose.

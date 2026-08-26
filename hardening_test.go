@@ -19,11 +19,8 @@ import (
 
 // ── replay and reordering ─────────────────────────────────────────────────
 
-// A verified checksum proves a frame came from the peer. It does not prove the
-// frame belongs here. Without a sequence check, anyone able to reorder or
-// replay TCP segments can re-deliver a previously valid frame — a duplicated
-// response, or a stale one substituted for the current answer — and every
-// signature still verifies. That is what the RFC 4121 sequence field is for.
+// A checksum proves a frame came from the peer, not that it belongs here.
+// Without a sequence check a replayed frame still verifies.
 func TestReplayedFrameIsRejected(t *testing.T) {
 	key := testKey()
 	conn := newConn(nil, layerIntegrity, &key, 0)
@@ -32,7 +29,7 @@ func TestReplayedFrameIsRejected(t *testing.T) {
 	if _, err := conn.unwrap(first); err != nil {
 		t.Fatalf("first frame: %v", err)
 	}
-	// The same bytes again: a perfectly valid signature, wrong position.
+	// The same bytes again: valid signature, wrong position.
 	if _, err := conn.unwrap(first); err == nil {
 		t.Fatal("a replayed frame was accepted")
 	} else if !strings.Contains(err.Error(), "replayed") {
@@ -54,9 +51,8 @@ func TestOutOfOrderFrameIsRejected(t *testing.T) {
 	}
 }
 
-// Implementations differ on whether the first frame is numbered 0 or 1, and
-// only the ordering carries meaning. Re-base once rather than refuse to talk
-// to half the ecosystem.
+// Implementations differ on whether the first frame is 0 or 1; only ordering
+// carries meaning. Re-base once.
 func TestPeerMayStartItsSequenceAtZero(t *testing.T) {
 	key := testKey()
 	conn := newConn(nil, layerIntegrity, &key, 0)
@@ -89,10 +85,8 @@ func signedFrame(t *testing.T, key krbtypes.EncryptionKey, seq uint64, payload [
 
 // ── poisoning ─────────────────────────────────────────────────────────────
 
-// A frame that fails to verify has already been consumed from the socket, so
-// the stream cannot be resynchronised: the next read would parse a header out
-// of the middle of a message and produce plausible garbage. The connection has
-// to refuse further work.
+// A frame that fails to verify is already consumed, so the stream cannot be
+// resynchronised. The connection must refuse further work.
 func TestFailedVerificationPoisonsTheConnection(t *testing.T) {
 	key := testKey()
 	server, client := net.Pipe()
@@ -115,9 +109,7 @@ func TestFailedVerificationPoisonsTheConnection(t *testing.T) {
 	if conn.Err() == nil {
 		t.Fatal("a verification failure should poison the connection")
 	}
-	// A deadline, because the failure mode without poisoning is a BLOCK, not an
-	// error: the next read waits for a frame the peer will never send. A test
-	// that hangs reports nothing useful.
+	// Deadline: without poisoning this blocks rather than errors.
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := conn.Read(buf); err == nil {
 		t.Fatal("a poisoned connection should refuse further reads")
@@ -132,9 +124,8 @@ func TestFailedVerificationPoisonsTheConnection(t *testing.T) {
 
 // ── peer buffer limits ────────────────────────────────────────────────────
 
-// The peer announces the largest frame it will accept during layer
-// negotiation. Exceeding it fails on the far side with something unhelpful, so
-// it is refused here where the message names the actual constraint.
+// The peer announces its largest acceptable frame during layer negotiation.
+// Refuse locally, where the message can name the constraint.
 func TestOversizedMessageIsRefusedAgainstThePeerBuffer(t *testing.T) {
 	key := testKey()
 	_, client := net.Pipe()
@@ -144,9 +135,7 @@ func TestOversizedMessageIsRefusedAgainstThePeerBuffer(t *testing.T) {
 	if _, err := conn.Write(make([]byte, 4096)); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	// A deadline, because without the check the failure is a BLOCK: the frame
-	// goes to a peer that will never accept it and Flush waits forever. That is
-	// the operational symptom the check exists to convert into a message.
+	// Deadline: without the check Flush blocks forever.
 	_ = client.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	err := conn.Flush()
 	if err == nil {
@@ -161,8 +150,7 @@ func TestOversizedMessageIsRefusedAgainstThePeerBuffer(t *testing.T) {
 	}
 }
 
-// With no layer in force there is no SASL buffer to respect, so the limit must
-// not be applied — it would refuse traffic the peer would have accepted.
+// With no layer in force there is no SASL buffer, so the limit must not apply.
 func TestPeerBufferIsNotAppliedWithoutASecurityLayer(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
@@ -193,9 +181,8 @@ func TestCloseIsIdempotent(t *testing.T) {
 
 // ── context ───────────────────────────────────────────────────────────────
 
-// The negotiation has no request/response structure a caller could time out
-// around, so a peer that accepts the connection and then says nothing would
-// hang until the deadline. Cancelling must unblock it promptly.
+// A peer that accepts the connection and then says nothing would hang until
+// the deadline. Cancelling must unblock it promptly.
 func TestHandshakeHonoursContextCancellation(t *testing.T) {
 	server, client := net.Pipe() // accepts, then says nothing
 	defer server.Close()
@@ -220,9 +207,8 @@ func TestHandshakeHonoursContextCancellation(t *testing.T) {
 	}
 }
 
-// A caller who forgets to log in gets an explanation. gokrb5 dereferences its
-// ticket cache unguarded, so without this the library segfaults the caller's
-// process during the handshake.
+// gokrb5 dereferences its ticket cache unguarded, so a never-logged-in client
+// would segfault the caller's process.
 func TestUnloggedInClientIsRejectedNotFatal(t *testing.T) {
 	err := Config{
 		Client:           &krbclient.Client{},
@@ -236,8 +222,7 @@ func TestUnloggedInClientIsRejectedNotFatal(t *testing.T) {
 	}
 }
 
-// And if something unset slips past validation anyway, the panic becomes an
-// error rather than taking the process down.
+// A panic that slips past validation becomes an error.
 func TestPanicFromTheKerberosLibraryBecomesAnError(t *testing.T) {
 	guarded := guardInitToken(func() ([]byte, krbtypes.EncryptionKey, error) {
 		var cache *struct{ m map[string]int }
@@ -255,8 +240,7 @@ func TestPanicFromTheKerberosLibraryBecomesAnError(t *testing.T) {
 
 // ── _HOST resolution ──────────────────────────────────────────────────────
 
-// A principal built around a bare IP will not match the server's keytab, so a
-// literal address is resolved the way Hadoop's SecurityUtil does.
+// A principal built around a bare IP will not match the server's keytab.
 func TestResolveHostKeepsHostnamesAndPortsOut(t *testing.T) {
 	for _, tc := range []struct{ addr, want string }{
 		{"metastore.example.com:9083", "metastore.example.com"},
@@ -271,7 +255,7 @@ func TestResolveHostKeepsHostnamesAndPortsOut(t *testing.T) {
 // An unresolvable literal falls back to itself, which produces a clear
 // Kerberos error rather than a silently wrong principal.
 func TestResolveHostFallsBackToTheLiteral(t *testing.T) {
-	// 203.0.113.0/24 is TEST-NET-3: reserved for documentation, never resolves.
+	// TEST-NET-3: reserved for documentation, never resolves.
 	if got := resolveHost("203.0.113.7:9083"); got != "203.0.113.7" {
 		t.Fatalf("resolveHost of an unresolvable IP = %q, want the literal", got)
 	}

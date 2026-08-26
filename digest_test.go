@@ -12,10 +12,7 @@ import (
 
 // ── RFC 2831 correctness ──────────────────────────────────────────────────
 
-// The worked example from RFC 2831 §4. If the digest is wrong the server
-// simply rejects the credential, which reads like an expired or malformed
-// token — so this pins the arithmetic against the specification's own vector
-// rather than against our idea of it.
+// The worked example from RFC 2831 §4.
 func TestDigestMatchesRFC2831Example(t *testing.T) {
 	state := &digestState{
 		username: "chris",
@@ -29,16 +26,13 @@ func TestDigestMatchesRFC2831Example(t *testing.T) {
 	if got := state.digest(true); got != "d388dad90d4bbd760a152321f2143af7" {
 		t.Fatalf("response = %s, want the RFC 2831 §4 value", got)
 	}
-	// The server's rspauth over the same exchange. It differs only in A2, which
-	// is what stops one being replayed as the other.
+	// rspauth over the same exchange; differs only in A2.
 	if got := state.digest(false); got != "ea40f60335c427b5527b84dbabcdfffd" {
 		t.Fatalf("rspauth = %s, want the RFC 2831 §4 value", got)
 	}
 }
 
-// A server that cannot compute rspauth does not hold the token's password and
-// is therefore not the service it claims to be. Accepting it would make the
-// exchange one-way.
+// A server that cannot compute rspauth does not hold the token's password.
 func TestServerRspauthIsVerified(t *testing.T) {
 	state := &digestState{
 		username: "chris", password: "secret",
@@ -59,9 +53,8 @@ func TestServerRspauthIsVerified(t *testing.T) {
 	}
 }
 
-// Directives are quoted or bare, and qop and cipher are comma-separated lists
-// inside their quotes. A parser that mishandles either picks the wrong
-// protection level.
+// Directives are quoted or bare; qop and cipher are comma-separated lists
+// inside their quotes.
 func TestDigestChallengeParsing(t *testing.T) {
 	challenge := []byte(`realm="hadoop",nonce="AbCd123",qop="auth,auth-int,auth-conf",` +
 		`charset=utf-8,algorithm=md5-sess,cipher="rc4,des"`)
@@ -81,8 +74,7 @@ func TestDigestChallengeParsing(t *testing.T) {
 	}
 }
 
-// A challenge with no qop directive means auth, per RFC 2831 §2.1.1. Treating
-// it as "nothing offered" would refuse servers that are behaving correctly.
+// No qop directive means auth, RFC 2831 §2.1.1.
 func TestMissingQopDirectiveMeansAuth(t *testing.T) {
 	state := &digestState{username: "u", password: "p", uri: "hive/h"}
 	if _, err := state.respond([]byte(`realm="r",nonce="n"`), allAllowed); err != nil {
@@ -93,8 +85,7 @@ func TestMissingQopDirectiveMeansAuth(t *testing.T) {
 	}
 }
 
-// Protection is chosen the same way as on the GSSAPI path, so the mechanism
-// does not change what a policy means.
+// Protection is chosen as on the GSSAPI path.
 func TestDigestSelectsStrongestPermittedQop(t *testing.T) {
 	for _, tc := range []struct {
 		offered string
@@ -117,8 +108,7 @@ func TestDigestSelectsStrongestPermittedQop(t *testing.T) {
 	}
 }
 
-// auth-conf over DIGEST-MD5 is RC4 or DES. Refusing is deliberate, and the
-// error has to say so rather than looking like a gap.
+// auth-conf over DIGEST-MD5 is RC4 or DES; refusing is deliberate.
 func TestDigestRefusesConfidentialityWithAReason(t *testing.T) {
 	state := &digestState{qop: "auth-conf"}
 	_, err := state.layer()
@@ -135,7 +125,6 @@ func TestDigestRefusesConfidentialityWithAReason(t *testing.T) {
 
 // ── delegation tokens ─────────────────────────────────────────────────────
 
-// The string a token file or an Oozie credential carries is Hadoop's
 // Token.encodeToUrlString: URL-safe base64 over a Writable layout.
 func TestParseDelegationToken(t *testing.T) {
 	encoded := encodeHadoopToken(t,
@@ -160,8 +149,7 @@ func TestParseDelegationToken(t *testing.T) {
 	}
 }
 
-// Tokens get copied through config files, environment variables and shell
-// scripts, arriving padded or not and in either alphabet.
+// Tokens arrive padded or not, in either alphabet.
 func TestParseDelegationTokenAcceptsEveryBase64Flavour(t *testing.T) {
 	raw := hadoopTokenBytes(t, []byte("id"), []byte("pw"), "KIND", "svc")
 	for name, encoded := range map[string]string{
@@ -176,8 +164,7 @@ func TestParseDelegationTokenAcceptsEveryBase64Flavour(t *testing.T) {
 	}
 }
 
-// The layout is not self-describing, so a wrong string decodes into nonsense
-// unless the lengths are checked against what is actually there.
+// The layout is not self-describing: lengths must be checked.
 func TestParseDelegationTokenRejectsRubbish(t *testing.T) {
 	for name, encoded := range map[string]string{
 		"not base64": "!!!not base64!!!",
@@ -192,8 +179,7 @@ func TestParseDelegationTokenRejectsRubbish(t *testing.T) {
 	}
 }
 
-// SASL carries both halves base64-encoded, which is what Java's
-// SaslClientCallbackHandler supplies.
+// SASL carries both halves base64-encoded, as SaslClientCallbackHandler does.
 func TestTokenIsPresentedAsBase64Credentials(t *testing.T) {
 	token := &DelegationToken{Identifier: []byte{0x01, 0x02}, Password: []byte{0x03, 0x04}}
 	if got := token.username(); got != base64.StdEncoding.EncodeToString([]byte{0x01, 0x02}) {
@@ -207,9 +193,7 @@ func TestTokenIsPresentedAsBase64Credentials(t *testing.T) {
 // ── the handshake ─────────────────────────────────────────────────────────
 
 // DIGEST-MD5 is server-first: the client announces the mechanism and sends an
-// EMPTY response, then the server challenges. Sending a token where the server
-// expects nothing is rejected as a malformed challenge, which reads like a
-// credential problem and sends people hunting in the wrong place.
+// EMPTY response, then the server challenges.
 func TestDigestHandshakeIsServerFirst(t *testing.T) {
 	var sawEmptyInitial bool
 	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
@@ -263,17 +247,14 @@ func TestDigestHandshakeSurfacesRejection(t *testing.T) {
 
 // ── auth-int framing ──────────────────────────────────────────────────────
 
-// RFC 2831 §2.3 appends MAC, message type and sequence to each message, which
-// is a different shape from GSSAPI's wrap. Getting it wrong desynchronises the
-// session from the second call, as always.
+// RFC 2831 §2.3 appends MAC, message type and sequence to each message.
 func TestDigestIntegrityFramingRoundTrips(t *testing.T) {
 	a1 := "an arbitrary A1 value"
 	kic, kis := digestIntegrityKeys(a1)
 
 	client := &Conn{layer: layerIntegrity,
 		digest: &digestKeys{clientToServer: kic, serverToClient: kis}}
-	// The peer signs with the other key, which is what makes the directions
-	// independent.
+	// The peer signs with the other key.
 	server := &Conn{layer: layerIntegrity,
 		digest: &digestKeys{clientToServer: kis, serverToClient: kic}}
 
@@ -371,8 +352,7 @@ func encodeHadoopToken(t *testing.T, identifier, password []byte, kind, service 
 		hadoopTokenBytes(t, identifier, password, kind, service))
 }
 
-// writeVInt mirrors Hadoop's WritableUtils.writeVInt, so the parser is tested
-// against the encoding it will actually meet.
+// writeVInt mirrors Hadoop's WritableUtils.writeVInt.
 func writeVInt(value int64) []byte {
 	if value >= -112 && value <= 127 {
 		return []byte{byte(value)}
@@ -402,14 +382,8 @@ func writeVInt(value int64) []byte {
 	return out
 }
 
-// A real Java server sends its rspauth as a separate OK and then waits. What it
-// waits for is COMPLETE, not OK: TSaslTransport sends
-// `sasl.isComplete() ? COMPLETE : OK`, and after rspauth the mechanism is
-// finished. Answering OK there deadlocks — both ends block on a read until the
-// client's timeout fires, with nothing in either log to say why.
-//
-// The fakes above fold rspauth into COMPLETE, so none of them can catch this;
-// it took a live HMS to surface it. This test models the server that found it.
+// A Java server sends rspauth as a separate OK and then waits for COMPLETE,
+// not OK. Answering OK deadlocks both ends until the client's timeout.
 func TestDigestAcknowledgesCompletionWithComplete(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
@@ -431,8 +405,7 @@ func TestDigestAcknowledgesCompletionWithComplete(t *testing.T) {
 		if err != nil {
 			return
 		}
-		// Recompute rspauth the way the server does, from the client's own
-		// cnonce, so the client's verify() has something real to check.
+		// Recompute rspauth from the client's own cnonce.
 		fields := parseDigestChallenge(response)
 		peer := &digestState{
 			username: token.username(), password: token.secret(),
@@ -470,9 +443,8 @@ func TestDigestAcknowledgesCompletionWithComplete(t *testing.T) {
 	}
 }
 
-// The digest-uri Hadoop expects is the literal string "null/default", not the
-// service/host pair RFC 2831 describes. A live HMS rejects anything else with
-// "Mismatched URI: hive/localhost; expecting: null/default".
+// Hadoop expects the literal digest-uri "null/default", not RFC 2831's
+// service/host pair.
 func TestDigestURIDefaultsToHadoops(t *testing.T) {
 	state := &digestState{username: "u", password: "p"}
 	if got := state.digestURI(); got != "null/default" {
@@ -502,12 +474,9 @@ func TestDigestURIDefaultsToHadoops(t *testing.T) {
 	}
 }
 
-// A privacy cluster offers only auth-conf over DIGEST-MD5. The refusal must
-// happen when the level is chosen, not after the response is on the wire:
-// selecting auth-conf and then omitting the cipher directive makes the server
-// answer "digest response format violation. No cipher specified", which
-// describes a broken client rather than a policy decision, and leaves the
-// caller nothing to test for.
+// The auth-conf refusal must happen when the level is chosen, not after the
+// response is on the wire: otherwise the server answers "No cipher specified"
+// and the caller has nothing to test for.
 func TestDigestDeclinesConfBeforeAnsweringTheChallenge(t *testing.T) {
 	var responded bool
 	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
@@ -531,8 +500,7 @@ func TestDigestDeclinesConfBeforeAnsweringTheChallenge(t *testing.T) {
 	}
 }
 
-// Offering both means either is acceptable to the peer, so the strongest level
-// this mechanism can safely carry wins rather than the whole exchange failing.
+// Offering both means either is acceptable, so auth-int wins over failing.
 func TestDigestPrefersIntegrityWhenConfIsAlsoOffered(t *testing.T) {
 	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
 		switch round {

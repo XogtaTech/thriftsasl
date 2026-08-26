@@ -6,29 +6,21 @@ import (
 	"fmt"
 )
 
-// DelegationToken is a Hadoop delegation token.
+// DelegationToken is a Hadoop delegation token: how work that outlives an
+// interactive login authenticates (YARN containers, Oozie actions, Spark
+// executors, anything reading HADOOP_TOKEN_FILE_LOCATION).
 //
-// Delegation tokens are how work that outlives an interactive login
-// authenticates: a job acquires one while it still has a Kerberos ticket, and
-// every task then presents the token instead. YARN containers, Oozie actions,
-// Spark executors and anything reading HADOOP_TOKEN_FILE_LOCATION are all in
-// that position, which is why a client speaking only Kerberos cannot be used
-// from inside a job.
-//
-// Over SASL a token authenticates with DIGEST-MD5 rather than GSSAPI: the
-// identifier is the username and the password is the secret, both base64.
+// Over SASL it authenticates with DIGEST-MD5, not GSSAPI: the identifier is
+// the username and the password the secret, both base64.
 type DelegationToken struct {
-	// Identifier is the serialized token identifier — the username, in SASL
-	// terms.
+	// Identifier is the serialized token identifier: the SASL username.
 	Identifier []byte
 	// Password is the token's secret.
 	Password []byte
-	// Kind names the issuing service, e.g. "HIVE_DELEGATION_TOKEN". Carried
-	// for diagnostics; the handshake does not use it.
+	// Kind names the issuing service, e.g. "HIVE_DELEGATION_TOKEN".
+	// Diagnostic only.
 	Kind string
-	// Service identifies the endpoint the token is valid for. Also diagnostic:
-	// Hadoop uses it to pick a token out of a set, a choice the caller has
-	// already made by the time one arrives here.
+	// Service identifies the endpoint the token is valid for. Diagnostic only.
 	Service string
 }
 
@@ -45,8 +37,7 @@ func (t *DelegationToken) validate() error {
 	return nil
 }
 
-// username renders the identifier as DIGEST-MD5 expects it, matching Java's
-// SaslClientCallbackHandler.
+// username renders the identifier as Java's SaslClientCallbackHandler does.
 func (t *DelegationToken) username() string {
 	return base64.StdEncoding.EncodeToString(t.Identifier)
 }
@@ -55,15 +46,12 @@ func (t *DelegationToken) secret() string {
 	return base64.StdEncoding.EncodeToString(t.Password)
 }
 
-// ParseDelegationToken decodes the string Hadoop's Token.encodeToUrlString
-// produces — what is found in a token file, an Oozie credential, or
-// HiveServer2's delegation-token string.
+// ParseDelegationToken decodes what Token.encodeToUrlString produces: URL-safe
+// base64 over Hadoop's Writable layout — identifier and password as vint-
+// prefixed bytes, then kind and service as Text.
 //
-// The encoding is URL-safe base64 over Hadoop's Writable layout: identifier
-// and password each as a variable-length integer followed by their bytes, then
-// kind and service as Text. That is not self-describing, so a wrong string
-// tends to decode into nonsense rather than fail. Every length is checked
-// against what is actually present so that it fails instead.
+// The layout is not self-describing, so every length is checked against what
+// is present; otherwise a wrong string decodes to nonsense rather than fails.
 func ParseDelegationToken(encoded string) (*DelegationToken, error) {
 	raw, err := decodeTokenBase64(encoded)
 	if err != nil {
@@ -102,9 +90,8 @@ func ParseDelegationToken(encoded string) (*DelegationToken, error) {
 	return token, token.validate()
 }
 
-// decodeTokenBase64 accepts the URL-safe alphabet Hadoop emits and the standard
-// one, padded or not. Tokens get copied through config files, environment
-// variables and shell scripts, and arrive in all four combinations.
+// decodeTokenBase64 accepts either alphabet, padded or not: tokens arrive in
+// all four combinations after passing through config files and shell scripts.
 func decodeTokenBase64(encoded string) ([]byte, error) {
 	for _, encoding := range []*base64.Encoding{
 		base64.RawURLEncoding,
@@ -127,9 +114,8 @@ type writableReader struct {
 
 func (r *writableReader) remaining() int { return len(r.buf) - r.at }
 
-// vint reads a WritableUtils variable-length integer: a single byte in
-// [-112, 127] encodes itself, otherwise the first byte carries the sign and the
-// number of bytes that follow.
+// vint reads a WritableUtils variable-length integer: a byte in [-112, 127]
+// encodes itself, otherwise it carries the sign and the following byte count.
 func (r *writableReader) vint(field string) (int64, error) {
 	if r.remaining() < 1 {
 		return 0, fmt.Errorf("thriftsasl: delegation token truncated before %s", field)

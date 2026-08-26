@@ -13,13 +13,9 @@ import (
 // RFC 4121 §4.2.4 wrap tokens with confidentiality.
 //
 // gokrb5 builds only the UNSEALED layout — header(16) || plaintext ||
-// checksum — and never sets the Sealed flag, so there is nothing upstream to
-// call for auth-conf. Encrypting a payload and posting it into an unsealed
-// token, which is a common shortcut, produces a shape no Java or MIT peer
-// emits or accepts.
-//
-// A sealed token appends the 16-octet header to the plaintext, encrypts the
-// whole thing, and rotates the result right by (RRC + EC).
+// checksum — so there is nothing upstream to call for auth-conf. A sealed
+// token appends the 16-octet header to the plaintext, encrypts the whole
+// thing, and rotates the result right by (RRC + EC).
 
 const (
 	gssTokenIDWrap0 = 0x05
@@ -36,13 +32,9 @@ func sealWrapToken(key krbtypes.EncryptionKey, seq uint64, payload []byte) ([]by
 		return nil, err
 	}
 
-	// EC counts filler octets inserted between the payload and the trailing
-	// header, and it exists because not every cipher preserves length. A
-	// block cipher in CBC mode — 3DES, for one — pads its input, so decrypting
-	// returns more bytes than were encrypted and a receiver that assumes
-	// otherwise hands back the padding as payload. Pad deliberately, to the
-	// cipher's block size, and declare it. AES-CTS reports a block size of one
-	// and needs no filler, which is why this went unnoticed against AES.
+	// EC counts filler octets between the payload and the trailing header. A
+	// block cipher pads its input, so without declared filler a receiver hands
+	// the padding back as payload. AES-CTS reports block size 1 and needs none.
 	extraCount := 0
 	if block := encType.GetMessageBlockByteSize(); block > 1 {
 		if remainder := (len(payload) + gssHeaderLen) % block; remainder != 0 {
@@ -104,8 +96,7 @@ func openWrapToken(key krbtypes.EncryptionKey, token []byte) ([]byte, error) {
 	return openWrapTokenWithUsage(key, token, keyusage.GSSAPI_ACCEPTOR_SEAL)
 }
 
-// openWrapTokenWithUsage is openWrapToken with the key usage supplied, so a
-// token this side sealed can be opened in a test without a live peer.
+// openWrapTokenWithUsage is openWrapToken with the key usage supplied.
 func openWrapTokenWithUsage(key krbtypes.EncryptionKey, token []byte, usage uint32) ([]byte, error) {
 	if len(token) < gssHeaderLen {
 		return nil, fmt.Errorf("thriftsasl: wrap token is %d bytes, want at least %d",

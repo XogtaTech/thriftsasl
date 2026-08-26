@@ -17,11 +17,9 @@ import (
 // Conn is a net.Conn that frames per message and applies the negotiated SASL
 // security layer to each one.
 //
-// It is NOT safe for concurrent use, and deliberately so: a Thrift session is a
-// request/response sequence over one connection, and a second goroutine writing
-// mid-message would interleave bytes into the same frame. Give each goroutine
-// its own connection. Close is the exception — it is safe to call from
-// anywhere, and more than once.
+// Not safe for concurrent use: a second goroutine writing mid-message would
+// interleave bytes into the same frame. Close is the exception, and is
+// idempotent.
 type Conn struct {
 	net.Conn
 	wbuf   []byte // outgoing message buffer; Flush frames it
@@ -40,19 +38,16 @@ type Conn struct {
 	// security-layer negotiation. Zero means it did not say.
 	peerMaxBuf uint32
 
-	// failed latches a protocol or cryptographic failure. A stream that has
-	// desynchronised or failed verification cannot be recovered by reading
-	// further — every later frame is parsed from the wrong offset — so the
-	// connection refuses work rather than emitting plausible garbage.
+	// failed latches a protocol or cryptographic failure. A desynchronised
+	// stream cannot be recovered by reading further.
 	failed error
 
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Fail marks the connection unusable. Exported state is deliberate: a caller
-// that detects corruption above this layer should be able to stop the
-// connection being reused from a pool.
+// Fail marks the connection unusable, so a caller detecting corruption above
+// this layer can stop it being reused from a pool.
 func (conn *Conn) Fail(err error) {
 	if conn.failed == nil {
 		conn.failed = err
@@ -62,9 +57,7 @@ func (conn *Conn) Fail(err error) {
 // Err reports the failure that poisoned the connection, if any.
 func (conn *Conn) Err() error { return conn.failed }
 
-// Close closes the underlying connection exactly once, so a generated client
-// that closes in both a defer and an error path does not see a spurious
-// "use of closed network connection".
+// Close closes the underlying connection exactly once.
 func (conn *Conn) Close() error {
 	conn.closeOnce.Do(func() { conn.closeErr = conn.Conn.Close() })
 	return conn.closeErr
@@ -78,13 +71,8 @@ func newConn(conn net.Conn, layer byte, sessionKey *krbtypes.EncryptionKey, peer
 	return framed
 }
 
-// wrap applies the negotiated security layer to one outgoing frame.
-//
-// Thrift's TSaslTransport hands every frame to sasl.wrap once a layer is in
-// force, so an auth-int or auth-conf peer expects a GSSAPI token on the wire,
-// not the bare Thrift bytes. The shape mirrors the HDFS RPC client's
-// saslTransport: the message becomes the token's payload, encrypted first when
-// the layer is confidentiality.
+// wrap applies the negotiated security layer to one outgoing frame. Once a
+// layer is in force the peer expects a GSSAPI token, not bare Thrift bytes.
 func (conn *Conn) wrap(payload []byte) ([]byte, error) {
 	if conn.layer == layerNone {
 		return payload, nil
@@ -101,9 +89,8 @@ func (conn *Conn) wrap(payload []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// gokrb5 stamps sequence zero on every token it builds, and the checksum
-	// covers that field, so a peer with sequence detection rejects a stream
-	// that repeats it. Count here and re-sign.
+	// gokrb5 stamps sequence zero on every token and the checksum covers that
+	// field, so a peer with sequence detection rejects the stream. Re-sign.
 	conn.sendSeq++
 	token.SndSeqNum = conn.sendSeq
 	token.CheckSum = nil
@@ -118,9 +105,8 @@ func (conn *Conn) unwrap(frame []byte) ([]byte, error) {
 	return conn.unwrapAs(frame, keyusage.GSSAPI_ACCEPTOR_SEAL)
 }
 
-// unwrapAs is unwrap with the key usage supplied. The two directions of a
-// GSSAPI session use different usages, so verifying a frame this side produced
-// requires naming the other one.
+// unwrapAs is unwrap with the key usage supplied; the two directions of a
+// GSSAPI session use different usages.
 func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 	if conn.layer == layerNone {
 		return frame, nil
@@ -144,20 +130,13 @@ func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 	return token.Payload, nil
 }
 
-// checkRecvSeq enforces that the peer's frames arrive in order.
-//
-// The checksum proves a frame was produced by the peer; it does not prove the
-// frame belongs *here*. Without a sequence check an attacker who can reorder
-// or replay TCP segments can replay a previously valid frame — a duplicated
-// response, or an old one substituted for a new one — and every signature
-// still verifies. Checking the counter is the difference between "this came
-// from the peer" and "this is the peer's next message", and it is why RFC 4121
-// carries the field at all.
+// checkRecvSeq enforces that the peer's frames arrive in order. The checksum
+// proves a frame came from the peer, not that it belongs here: without this a
+// replayed or reordered frame still verifies.
 func (conn *Conn) checkRecvSeq(got uint64) error {
 	conn.recvSeq++
 	if got != conn.recvSeq {
-		// Tolerate a peer that starts its counter at zero rather than one:
-		// implementations differ on the first value, and only the *sequence*
+		// Implementations differ on the first value; only the sequence
 		// matters. Re-base once, on the first frame only.
 		if conn.recvSeq == 1 && got == 0 {
 			conn.recvSeq = 0
@@ -198,9 +177,8 @@ func (conn *Conn) Read(p []byte) (int, error) {
 		plain, err := conn.unwrap(conn.buf)
 		if err != nil {
 			conn.buf = nil
-			// The frame is unusable and its bytes are already consumed, so the
-			// stream cannot be resynchronised. Latch rather than let the next
-			// read parse a header out of the middle of a message.
+			// Bytes are already consumed, so the stream cannot be
+			// resynchronised. Latch rather than parse the next header mid-message.
 			conn.Fail(err)
 			return 0, err
 		}
@@ -218,13 +196,8 @@ func (conn *Conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Write buffers payload bytes; Flush emits them as exactly one frame.
-//
-// The SASL layer owns framing and refuses to promise anything about the
-// transport beneath it: a Write per protocol field, or a transport that
-// buffers, must both produce identical wire output. Callers therefore Write
-// freely and Flush once per message — mirroring TBufferedTransport's
-// contract, which is what every Java peer assumes sits under TSasl.
+// Write buffers payload bytes; Flush emits them as exactly one frame. Write
+// freely and Flush once per message, as TBufferedTransport does.
 func (conn *Conn) Write(p []byte) (int, error) {
 	conn.wbuf = append(conn.wbuf, p...)
 	return len(p), nil
@@ -246,9 +219,7 @@ func (conn *Conn) Flush() error {
 		return err
 	}
 	// Check the wrapped length, not the payload: sealing adds a header and
-	// padding, so a payload just under the cap can produce a frame just over
-	// it. The peer sizes its read buffer from the announced length, so an
-	// oversized frame is refused rather than sent and rejected opaquely.
+	// padding, so a payload under the cap can produce a frame over it.
 	if len(body) > maxSASLFrame {
 		return fmt.Errorf("thriftsasl: message wraps to %d bytes, over the %d-byte cap",
 			len(body), maxSASLFrame)
@@ -269,9 +240,6 @@ func (conn *Conn) Flush() error {
 	return nil
 }
 
-// kerberosInitToken builds the real AP_REQ token from the logged-in client,
-// resolving _HOST in the SPN against the connection's host.
-
 func debugSASL() bool { return os.Getenv("THRIFTSASL_DEBUG") != "" }
 
 // isWrapToken reports whether a negotiation payload carries the RFC 4121 wrap
@@ -280,20 +248,10 @@ func isWrapToken(payload []byte) bool {
 	return len(payload) >= 2 && payload[0] == 0x05 && payload[1] == 0x04
 }
 
-// negotiateSecurityLayer answers the server's wrapped QOP proposal.
-//
-// SASL/GSSAPI's final leg exchanges one wrapped blob each way: the server
-// proposes its maximum buffer size and supported protection layers, and the
-// client replies with its own maximum and a single chosen layer. Artio speaks
-// authentication only — integrity/privacy wrapping would belong in the frame
-// transport below, and peer traffic already rides Kerberized RPC-grade
-// links — so the answer always selects layer 0x01.
-
 // Protection reports the security layer negotiated for this connection.
 func (conn *Conn) Protection() Protection { return Protection(conn.layer) }
 
-// Remaining reports how much of the current inbound frame is unread, so a
-// Thrift transport can size its reads instead of growing a buffer per field.
+// Remaining reports how much of the current inbound frame is unread.
 func (conn *Conn) Remaining() uint64 {
 	if conn.offset >= len(conn.buf) {
 		return 0
@@ -302,8 +260,7 @@ func (conn *Conn) Remaining() uint64 {
 }
 
 // digestKeys carries the per-direction signing keys of a DIGEST-MD5 session.
-// RFC 2831 frames differently from GSSAPI: the MAC, message type and sequence
-// number are appended to the message rather than wrapped around it.
+// RFC 2831 appends the MAC, message type and sequence rather than wrapping.
 type digestKeys struct {
 	clientToServer []byte
 	serverToClient []byte

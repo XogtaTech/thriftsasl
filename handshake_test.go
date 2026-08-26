@@ -207,8 +207,7 @@ func TestFrameConnRejectsImplausibleLength(t *testing.T) {
 	if _, e := err(buf); e == nil || !strings.Contains(e.Error(), "over the") {
 		t.Fatalf("expected oversized frame refusal, got %v", e)
 	}
-	// An announced length that large means the stream is not what we think it
-	// is, so the connection must not be reused.
+	// A length that large means the stream is not what we think it is.
 	if framed.Err() == nil {
 		t.Fatal("an implausible frame length should poison the connection")
 	}

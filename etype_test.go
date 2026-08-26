@@ -17,9 +17,8 @@ import (
 // Directory and MIT 1.19+ increasingly issue the RFC 8009 SHA-2 types, and
 // older estates still carry RC4 and 3DES.
 //
-// Wrap-token geometry depends on it — the checksum field is sized from the
-// etype's HMAC length — so "works against our cluster" is not evidence it works
-// against anyone else's. These exercise every type gokrb5 can instantiate.
+// Wrap-token geometry depends on it: the checksum field is sized from the
+// etype's HMAC length. These exercise every type gokrb5 can instantiate.
 
 // allEtypes is every encryption type gokrb5 implements, which is the set a
 // caller could plausibly be handed.
@@ -122,9 +121,8 @@ func TestIntegrityWrapAcrossEncryptionTypes(t *testing.T) {
 	}
 }
 
-// The checksum field width is taken from the etype's HMAC length. If that ever
-// diverges from what the token declares, a peer reads the payload at the wrong
-// offset — so assert the relationship rather than trusting it.
+// The checksum field width comes from the etype's HMAC length; a divergence
+// makes a peer read the payload at the wrong offset.
 func TestWrapTokenChecksumWidthMatchesEtype(t *testing.T) {
 	for _, et := range allEtypes {
 		t.Run(et.name, func(t *testing.T) {
@@ -152,8 +150,7 @@ func TestWrapTokenChecksumWidthMatchesEtype(t *testing.T) {
 	}
 }
 
-// A key whose length does not match its etype is a configuration fault, not a
-// crash. gokrb5 will reject it; the point is that it surfaces as an error.
+// A key whose length does not match its etype must surface as an error.
 func TestMismatchedKeyLengthIsAnError(t *testing.T) {
 	key := krbtypes.EncryptionKey{
 		KeyType:  etypeID.AES256_CTS_HMAC_SHA1_96,

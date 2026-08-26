@@ -7,15 +7,10 @@ import (
 )
 
 // After the acceptor proof (AP_REP) the client MUST send an OK carrying a
-// zero-length payload, per RFC 2222 §7.2.1 — even though the mechanism has no
-// further token to emit, because the Kerberos context is established the moment
-// the proof verifies.
+// zero-length payload, RFC 2222 §7.2.1.
 //
-// The server blocks on that message before proposing the security layer, so
-// omitting it deadlocks both ends: the client waits for COMPLETE that the
-// server will not send until it hears from the client. That is the deadlock
-// this guards, and it is invisible to a test that only checks the happy path
-// where the server speaks first.
+// The server blocks on it before proposing the security layer, so omitting it
+// deadlocks both ends.
 func TestClientAnswersAcceptorProofWithEmptyOK(t *testing.T) {
 	type observed struct {
 		status byte
@@ -42,8 +37,7 @@ func TestClientAnswersAcceptorProofWithEmptyOK(t *testing.T) {
 		if _, _, err := readSaslMessage(conn); err != nil {
 			return
 		}
-		// An acceptor proof: an ASN.1 Kerberos tag, deliberately NOT the
-		// "05 04" wrap-token header that selects the security-layer branch.
+		// An ASN.1 Kerberos tag, not the "05 04" wrap-token header.
 		if err := writeSaslMessage(conn, saslStatusOK, []byte{0x6f, 0x20, 0x30, 0x1e}); err != nil {
 			return
 		}

@@ -9,15 +9,11 @@ import (
 	"github.com/xogtatech/thriftsasl"
 )
 
-// Transport adapts a thriftsasl.Conn to apache/thrift's TTransport, so a generated client
-// can use it unchanged.
+// Transport adapts a thriftsasl.Conn to apache/thrift's TTransport, so a
+// generated client can use it unchanged.
 //
-// The adapter exists for one reason worth stating plainly: TSaslTransport
-// frames per message, so one Thrift message must become exactly one SASL
-// frame. A caller handed a bare net.Conn and told to wrap it in TSocket gets
-// no Flush, several frames per message, and a peer that stops answering after
-// the first call. Binding Flush to the transport contract makes that correct
-// by construction rather than correct if remembered.
+// TSaslTransport frames per message: one Thrift message must become exactly
+// one SASL frame. Binding Flush to the transport contract enforces that.
 type Transport struct {
 	conn *thriftsasl.Conn
 	open bool
@@ -30,8 +26,7 @@ func NewTransport(conn *thriftsasl.Conn) *Transport {
 	return &Transport{conn: conn, open: conn != nil}
 }
 
-// DialTransport connects, authenticates, and returns a ready TTransport. This
-// is the entry point most callers want.
+// DialTransport connects, authenticates, and returns a ready TTransport.
 func DialTransport(ctx context.Context, addr string, cfg thriftsasl.Config) (*Transport, error) {
 	conn, err := thriftsasl.Dial(ctx, addr, cfg)
 	if err != nil {
@@ -41,8 +36,7 @@ func DialTransport(ctx context.Context, addr string, cfg thriftsasl.Config) (*Tr
 }
 
 // Protection reports the security layer that was negotiated. Worth logging at
-// startup: it is the difference between a connection an operator believes is
-// encrypted and one that merely authenticated.
+// startup.
 func (t *Transport) Protection() thriftsasl.Protection {
 	if t.conn == nil {
 		return thriftsasl.ProtectionAuth
@@ -54,10 +48,7 @@ func (t *Transport) Protection() thriftsasl.Protection {
 // deadlines.
 func (t *Transport) Conn() net.Conn { return t.conn }
 
-// Open reports whether the transport is usable. The SASL handshake happens
-// during Dial, so there is nothing left to open here; a generated client that
-// calls Open on an already-negotiated transport gets a no-op rather than a
-// second handshake.
+// Open is a no-op: the handshake happens during Dial.
 func (t *Transport) Open() error {
 	if t.conn == nil {
 		return thrift.NewTTransportException(thrift.NOT_OPEN,
@@ -101,8 +92,7 @@ func (t *Transport) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Flush emits everything buffered as exactly one SASL frame, which is what the
-// peer is waiting for.
+// Flush emits everything buffered as exactly one SASL frame.
 func (t *Transport) Flush(context.Context) error {
 	if !t.IsOpen() {
 		return thrift.NewTTransportException(thrift.NOT_OPEN, "thriftsasl: not open")
@@ -113,11 +103,8 @@ func (t *Transport) Flush(context.Context) error {
 	return nil
 }
 
-// RemainingBytes reports what is left of the current frame.
-//
-// Thrift uses this to size reads. Returning the real figure lets it allocate
-// once per message; the "unknown" sentinel would make it grow a buffer
-// repeatedly for every string and list in the response.
+// RemainingBytes reports what is left of the current frame, so Thrift can
+// allocate once per message rather than grow a buffer per field.
 func (t *Transport) RemainingBytes() uint64 {
 	if t.conn == nil {
 		return 0
