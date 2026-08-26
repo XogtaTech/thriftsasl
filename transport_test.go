@@ -217,7 +217,9 @@ func TestConfigValidation(t *testing.T) {
 		cfg  Config
 		want string
 	}{
-		{"no client", Config{ServicePrincipal: "hive/_HOST@R"}, "Kerberos client is required"},
+		{"no credential", Config{ServicePrincipal: "hive/_HOST@R"}, "a credential is required"},
+		{"both credentials", Config{Client: credentialledStub(), ServicePrincipal: "hive/_HOST@R",
+			Token: &DelegationToken{Identifier: []byte("i"), Password: []byte("p")}}, "use one"},
 		{"no principal", Config{Client: credentialledStub()}, "service principal is required"},
 		{"bad protection", Config{Client: credentialledStub(), ServicePrincipal: "a/b@C",
 			Allowed: []Protection{Protection(0x08)}}, "is not a protection level"},

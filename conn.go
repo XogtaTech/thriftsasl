@@ -1,6 +1,7 @@
 package thriftsasl
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -27,9 +28,11 @@ type Conn struct {
 	buf    []byte // incoming frame payload
 	offset int
 
-	// layer is the negotiated SASL security layer; sessionKey wraps under it.
+	// layer is the negotiated SASL security layer; sessionKey wraps under it
+	// for GSSAPI, digest for DIGEST-MD5. Exactly one is set.
 	layer      byte
 	sessionKey krbtypes.EncryptionKey
+	digest     *digestKeys
 	sendSeq    uint64
 	recvSeq    uint64
 
@@ -86,6 +89,9 @@ func (conn *Conn) wrap(payload []byte) ([]byte, error) {
 	if conn.layer == layerNone {
 		return payload, nil
 	}
+	if conn.digest != nil {
+		return conn.digestWrap(payload)
+	}
 	if conn.layer == layerConf {
 		conn.sendSeq++
 		return sealWrapToken(conn.sessionKey, conn.sendSeq, payload)
@@ -118,6 +124,9 @@ func (conn *Conn) unwrap(frame []byte) ([]byte, error) {
 func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 	if conn.layer == layerNone {
 		return frame, nil
+	}
+	if conn.digest != nil {
+		return conn.digestUnwrap(frame)
 	}
 	if conn.layer == layerConf {
 		return openWrapTokenWithUsage(conn.sessionKey, frame, usage)
@@ -290,4 +299,66 @@ func (conn *Conn) remaining() uint64 {
 		return 0
 	}
 	return uint64(len(conn.buf) - conn.offset)
+}
+
+// digestKeys carries the per-direction signing keys of a DIGEST-MD5 session.
+// RFC 2831 frames differently from GSSAPI: the MAC, message type and sequence
+// number are appended to the message rather than wrapped around it.
+type digestKeys struct {
+	clientToServer []byte
+	serverToClient []byte
+	sendSeq        uint32
+	recvSeq        uint32
+}
+
+// newDigestConn builds a connection over a completed DIGEST-MD5 negotiation.
+func newDigestConn(conn net.Conn, layer byte, state *digestState) *Conn {
+	framed := &Conn{Conn: conn, layer: layer}
+	if layer != layerNone {
+		kic, kis := digestIntegrityKeys(state.a1)
+		framed.digest = &digestKeys{clientToServer: kic, serverToClient: kis}
+	}
+	return framed
+}
+
+// digestWrap appends the RFC 2831 §2.3 trailer: MAC, message type, sequence.
+func (conn *Conn) digestWrap(payload []byte) ([]byte, error) {
+	keys := conn.digest
+	mac := digestMAC(keys.clientToServer, keys.sendSeq, payload)
+
+	out := make([]byte, 0, len(payload)+16)
+	out = append(out, payload...)
+	out = append(out, mac...)
+	out = append(out, 0x00, 0x01) // message type, always 1
+	out = append(out,
+		byte(keys.sendSeq>>24), byte(keys.sendSeq>>16),
+		byte(keys.sendSeq>>8), byte(keys.sendSeq))
+	keys.sendSeq++
+	return out, nil
+}
+
+// digestUnwrap verifies and strips that trailer.
+func (conn *Conn) digestUnwrap(frame []byte) ([]byte, error) {
+	const trailer = 10 + 2 + 4 // MAC, message type, sequence
+	if len(frame) < trailer {
+		return nil, fmt.Errorf(
+			"thriftsasl: DIGEST-MD5 frame is %d bytes, shorter than its %d-byte trailer",
+			len(frame), trailer)
+	}
+	keys := conn.digest
+	payload := frame[:len(frame)-trailer]
+	rest := frame[len(frame)-trailer:]
+
+	gotSeq := uint32(rest[12])<<24 | uint32(rest[13])<<16 | uint32(rest[14])<<8 | uint32(rest[15])
+	if gotSeq != keys.recvSeq {
+		return nil, fmt.Errorf(
+			"thriftsasl: frame carries sequence %d, expected %d — the stream has "+
+				"been reordered, replayed or truncated", gotSeq, keys.recvSeq)
+	}
+	want := digestMAC(keys.serverToClient, gotSeq, payload)
+	if subtle.ConstantTimeCompare(want, rest[:10]) != 1 {
+		return nil, fmt.Errorf("thriftsasl: unverifiable frame from the peer")
+	}
+	keys.recvSeq++
+	return payload, nil
 }

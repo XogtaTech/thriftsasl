@@ -46,6 +46,39 @@ id, err := client.GetCurrentNotificationEventId(ctx)
 `_HOST` in the service principal is replaced with the host being dialed, the
 same convention Hadoop uses.
 
+## Delegation tokens
+
+Work that outlives an interactive login does not have a Kerberos ticket. A job
+acquires a delegation token while it still has one, and every task presents the
+token instead — which is the situation inside a YARN container, an Oozie
+action, a Spark executor, or anything reading `HADOOP_TOKEN_FILE_LOCATION`. A
+client that only speaks Kerberos cannot be used from any of them.
+
+Pass a token instead of a Kerberos client and the mechanism follows:
+
+```go
+token, err := thriftsasl.ParseDelegationToken(os.Getenv("HIVE_DELEGATION_TOKEN"))
+if err != nil {
+    return err
+}
+transport, err := thriftsasl.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
+    Token:            token,
+    ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
+})
+```
+
+`ParseDelegationToken` decodes what `Token.encodeToUrlString` produces — the
+string in a token file, an Oozie credential, or HiveServer2's
+`GetDelegationToken` response. It accepts either base64 alphabet, padded or
+not, because tokens get copied through config files and shell scripts and
+arrive in all four forms. If you already hold the raw halves, construct
+`DelegationToken` directly.
+
+Tokens authenticate over **DIGEST-MD5** rather than GSSAPI, because that is
+what Hadoop chose. The server's `rspauth` is verified, so the exchange stays
+mutual: a peer that cannot compute it does not hold the token's password and is
+not the service it claims to be.
+
 ## Protection levels
 
 SASL negotiates a security layer. On Hadoop that is exactly what
@@ -146,7 +179,14 @@ interleave bytes into the same frame. Give each goroutine its own connection.
 
 ## Status and limits
 
-- **GSSAPI only.** No `PLAIN`, `DIGEST-MD5`, or `CRAM-MD5`.
+- **GSSAPI and DIGEST-MD5.** No `PLAIN` or `CRAM-MD5`; there is no Hadoop path
+  that needs them.
+- **`auth-conf` over DIGEST-MD5 is refused, deliberately.** RFC 2831
+  confidentiality is RC4 or DES — the ciphers RFC 6331 cites in moving the
+  mechanism to Historic — and quietly encrypting a delegation token session
+  with RC4 would be worse than saying no. `auth` and `auth-int` both work; an
+  endpoint requiring privacy should be reached with Kerberos, where `auth-conf`
+  is AES.
 - **Client side only.** There is no SASL server transport here.
 - Exercised against a KDC-backed Hive Metastore at all three protection
   levels, with sustained multi-call sessions, alongside a Java client as a

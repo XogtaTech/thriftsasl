@@ -98,9 +98,20 @@ func (p Protection) String() string {
 var ErrProtectionUnsupported = ErrQOPUnsupported
 
 // Config describes how to authenticate.
+//
+// Supply exactly one credential: a Kerberos client, or a delegation token. The
+// mechanism follows from that choice — GSSAPI for a ticket, DIGEST-MD5 for a
+// token — because it is not a decision a caller should have to make. Which one
+// you have is decided by where the code runs: an interactive or keytab-driven
+// process has a ticket; anything launched by YARN, Oozie or Spark has a token.
 type Config struct {
-	// Client is a logged-in gokrb5 client. Required.
+	// Client is a logged-in gokrb5 client, for GSSAPI.
 	Client *krbclient.Client
+
+	// Token is a Hadoop delegation token, for DIGEST-MD5. Use
+	// ParseDelegationToken to decode the string a token file or an Oozie
+	// credential carries.
+	Token *DelegationToken
 
 	// ServicePrincipal is the server's Kerberos principal, e.g.
 	// "hive/_HOST@EXAMPLE.COM". A literal "_HOST" is replaced with the host
@@ -120,8 +131,20 @@ type Config struct {
 }
 
 func (c Config) validate() error {
-	if c.Client == nil {
-		return errors.New("thriftsasl: a Kerberos client is required")
+	switch {
+	case c.Client == nil && c.Token == nil:
+		return errors.New("thriftsasl: a credential is required — either a " +
+			"Kerberos client or a delegation token")
+	case c.Client != nil && c.Token != nil:
+		// Silently preferring one would make the other's failure invisible.
+		return errors.New("thriftsasl: both a Kerberos client and a delegation " +
+			"token were supplied; use one")
+	}
+	if c.Token != nil {
+		if err := c.Token.validate(); err != nil {
+			return err
+		}
+		return c.validateCommon()
 	}
 	if c.Client.Credentials == nil {
 		// gokrb5 dereferences its ticket cache without checking, so a
@@ -131,6 +154,10 @@ func (c Config) validate() error {
 		return errors.New("thriftsasl: the Kerberos client is not logged in " +
 			"(build it with client.NewWithKeytab, NewWithPassword or NewFromCCache)")
 	}
+	return c.validateCommon()
+}
+
+func (c Config) validateCommon() error {
 	if strings.TrimSpace(c.ServicePrincipal) == "" {
 		return errors.New("thriftsasl: a service principal is required")
 	}
@@ -142,6 +169,20 @@ func (c Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// serviceName is the first component of the service principal, which is what
+// DIGEST-MD5 uses to build its digest-uri: "hive" from
+// "hive/_HOST@EXAMPLE.COM".
+func (c Config) serviceName() string {
+	name := c.ServicePrincipal
+	if slash := strings.Index(name, "/"); slash >= 0 {
+		return name[:slash]
+	}
+	if at := strings.Index(name, "@"); at >= 0 {
+		return name[:at]
+	}
+	return name
 }
 
 func (c Config) timeout() time.Duration {
@@ -200,15 +241,22 @@ func Handshake(ctx context.Context, conn net.Conn, addr string, cfg Config) (*Co
 	// Bound the negotiation by whichever of the two the caller actually set.
 	// A hung peer during negotiation is otherwise unbounded: the exchange has
 	// no request/response structure a caller could time out around.
+	var err error
 	deadline := time.Now().Add(cfg.timeout())
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
 	_ = conn.SetDeadline(deadline)
 
-	framed, err := handshakeWithToken(ctx, conn,
-		guardInitToken(kerberosInitToken(cfg.Client, cfg.ServicePrincipal, resolveHost(addr))),
-		cfg.allowedMask())
+	host := resolveHost(addr)
+	var framed *Conn
+	if cfg.Token != nil {
+		framed, err = handshakeDigest(ctx, conn, cfg, host)
+	} else {
+		framed, err = handshakeWithToken(ctx, conn,
+			guardInitToken(kerberosInitToken(cfg.Client, cfg.ServicePrincipal, host)),
+			cfg.allowedMask())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -288,4 +336,29 @@ func guardInitToken(next initTokenFunc) initTokenFunc {
 		}()
 		return next()
 	}
+}
+
+// handshakeDigest runs the DIGEST-MD5 negotiation under a context, mirroring
+// the GSSAPI path so cancellation behaves the same whichever credential is in
+// use.
+func handshakeDigest(ctx context.Context, conn net.Conn, cfg Config, host string) (*Conn, error) {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	framed, err := saslDigestMD5Handshake(conn, cfg.Token,
+		cfg.serviceName(), host, cfg.allowedMask())
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 handshake: %w", ctx.Err())
+		}
+		return nil, err
+	}
+	return framed, nil
 }
