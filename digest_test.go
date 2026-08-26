@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ── RFC 2831 correctness ──────────────────────────────────────────────────
@@ -19,8 +20,7 @@ func TestDigestMatchesRFC2831Example(t *testing.T) {
 	state := &digestState{
 		username: "chris",
 		password: "secret",
-		service:  "imap",
-		host:     "elwood.innosoft.com",
+		uri:      "imap/elwood.innosoft.com",
 		realm:    "elwood.innosoft.com",
 		nonce:    "OA6MG9tEQGm2hh",
 		cnonce:   "OA6MHXh6VqTrRk",
@@ -42,7 +42,7 @@ func TestDigestMatchesRFC2831Example(t *testing.T) {
 func TestServerRspauthIsVerified(t *testing.T) {
 	state := &digestState{
 		username: "chris", password: "secret",
-		service: "imap", host: "elwood.innosoft.com",
+		uri:   "imap/elwood.innosoft.com",
 		realm: "elwood.innosoft.com", nonce: "OA6MG9tEQGm2hh",
 		cnonce: "OA6MHXh6VqTrRk", qop: "auth",
 	}
@@ -84,7 +84,7 @@ func TestDigestChallengeParsing(t *testing.T) {
 // A challenge with no qop directive means auth, per RFC 2831 §2.1.1. Treating
 // it as "nothing offered" would refuse servers that are behaving correctly.
 func TestMissingQopDirectiveMeansAuth(t *testing.T) {
-	state := &digestState{username: "u", password: "p", service: "hive", host: "h"}
+	state := &digestState{username: "u", password: "p", uri: "hive/h"}
 	if _, err := state.respond([]byte(`realm="r",nonce="n"`), allAllowed); err != nil {
 		t.Fatalf("a challenge without qop should mean auth: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestDigestSelectsStrongestPermittedQop(t *testing.T) {
 		{"auth", allAllowed, "auth"},
 		{"auth,auth-int", layerNone, "auth"},
 	} {
-		state := &digestState{username: "u", password: "p", service: "hive", host: "h"}
+		state := &digestState{username: "u", password: "p", uri: "hive/h"}
 		challenge := []byte(`realm="r",nonce="n",qop="` + tc.offered + `"`)
 		if _, err := state.respond(challenge, tc.allowed); err != nil {
 			t.Fatalf("offered %q: %v", tc.offered, err)
@@ -229,7 +229,7 @@ func TestDigestHandshakeIsServerFirst(t *testing.T) {
 	})
 
 	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
-	framed, err := saslDigestMD5Handshake(conn, token, "hive", "host", allAllowed)
+	framed, err := saslDigestMD5Handshake(conn, token, "hive/host", allAllowed)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestDigestHandshakeSurfacesRejection(t *testing.T) {
 		return 0, nil, false
 	})
 	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
-	_, err := saslDigestMD5Handshake(conn, token, "hive", "host", allAllowed)
+	_, err := saslDigestMD5Handshake(conn, token, "hive/host", allAllowed)
 	if err == nil {
 		t.Fatal("a rejected token should fail")
 	}
@@ -400,4 +400,159 @@ func writeVInt(value int64) []byte {
 		out = append(out, byte((toWrite>>shift)&0xFF))
 	}
 	return out
+}
+
+// A real Java server sends its rspauth as a separate OK and then waits. What it
+// waits for is COMPLETE, not OK: TSaslTransport sends
+// `sasl.isComplete() ? COMPLETE : OK`, and after rspauth the mechanism is
+// finished. Answering OK there deadlocks — both ends block on a read until the
+// client's timeout fires, with nothing in either log to say why.
+//
+// The fakes above fold rspauth into COMPLETE, so none of them can catch this;
+// it took a live HMS to surface it. This test models the server that found it.
+func TestDigestAcknowledgesCompletionWithComplete(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+
+	const nonce, realm = "servernonce", "hadoop"
+	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
+
+	ackStatus := make(chan byte, 1)
+	go func() {
+		defer close(ackStatus)
+		_ = server.SetDeadline(time.Now().Add(5 * time.Second))
+
+		readSaslMessage(server)                // START
+		readSaslMessage(server)                // empty initial response
+		writeSaslMessage(server, saslStatusOK, //nolint:errcheck
+			[]byte(`realm="`+realm+`",nonce="`+nonce+`",qop="auth"`))
+
+		_, response, err := readSaslMessage(server) // the client's digest-response
+		if err != nil {
+			return
+		}
+		// Recompute rspauth the way the server does, from the client's own
+		// cnonce, so the client's verify() has something real to check.
+		fields := parseDigestChallenge(response)
+		peer := &digestState{
+			username: token.username(), password: token.secret(),
+			uri:   "hive/host",
+			realm: realm, nonce: nonce, cnonce: fields["cnonce"][0], qop: "auth",
+		}
+		writeSaslMessage(server, saslStatusOK, []byte("rspauth="+peer.digest(false))) //nolint:errcheck
+
+		// The message under test.
+		status, _, err := readSaslMessage(server)
+		if err != nil {
+			return
+		}
+		ackStatus <- status
+		writeSaslMessage(server, saslStatusComplete, nil) //nolint:errcheck
+	}()
+
+	framed, err := saslDigestMD5Handshake(client, token, "hive/host", allAllowed)
+	if err != nil {
+		t.Fatalf("handshake against a server that sends rspauth separately: %v", err)
+	}
+	defer framed.Close()
+
+	select {
+	case status, ok := <-ackStatus:
+		if !ok {
+			t.Fatal("the server never saw the client's acknowledgement")
+		}
+		if status != saslStatusComplete {
+			t.Fatalf("acknowledged rspauth with status %d, want COMPLETE (%d) — "+
+				"a Java server will block waiting for it", status, saslStatusComplete)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the client's acknowledgement")
+	}
+}
+
+// The digest-uri Hadoop expects is the literal string "null/default", not the
+// service/host pair RFC 2831 describes. A live HMS rejects anything else with
+// "Mismatched URI: hive/localhost; expecting: null/default".
+func TestDigestURIDefaultsToHadoops(t *testing.T) {
+	state := &digestState{username: "u", password: "p"}
+	if got := state.digestURI(); got != "null/default" {
+		t.Fatalf("digest-uri = %q, want null/default — a Hadoop peer rejects anything else", got)
+	}
+
+	var sent []byte
+	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
+		switch round {
+		case 1:
+			return saslStatusOK, []byte(`realm="hadoop",nonce="abc",qop="auth"`), true
+		case 2:
+			sent = append([]byte(nil), payload...)
+			return saslStatusComplete, nil, true
+		}
+		return 0, nil, false
+	})
+	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
+	framed, err := saslDigestMD5Handshake(conn, token, "", allAllowed)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	defer framed.Close()
+
+	if !strings.Contains(string(sent), `digest-uri="null/default"`) {
+		t.Fatalf("response did not carry Hadoop's digest-uri: %s", sent)
+	}
+}
+
+// A privacy cluster offers only auth-conf over DIGEST-MD5. The refusal must
+// happen when the level is chosen, not after the response is on the wire:
+// selecting auth-conf and then omitting the cipher directive makes the server
+// answer "digest response format violation. No cipher specified", which
+// describes a broken client rather than a policy decision, and leaves the
+// caller nothing to test for.
+func TestDigestDeclinesConfBeforeAnsweringTheChallenge(t *testing.T) {
+	var responded bool
+	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
+		switch round {
+		case 1:
+			return saslStatusOK, []byte(`realm="hadoop",nonce="abc",qop="auth-conf"`), true
+		case 2:
+			responded = true
+			return saslStatusComplete, nil, true
+		}
+		return 0, nil, false
+	})
+
+	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
+	_, err := saslDigestMD5Handshake(conn, token, "", allAllowed)
+	if !errors.Is(err, ErrQOPUnsupported) {
+		t.Fatalf("auth-conf over DIGEST-MD5 should give ErrQOPUnsupported, got: %v", err)
+	}
+	if responded {
+		t.Fatal("the client answered the challenge before declining auth-conf")
+	}
+}
+
+// Offering both means either is acceptable to the peer, so the strongest level
+// this mechanism can safely carry wins rather than the whole exchange failing.
+func TestDigestPrefersIntegrityWhenConfIsAlsoOffered(t *testing.T) {
+	conn := digestFake(t, func(round int, payload []byte) (byte, []byte, bool) {
+		switch round {
+		case 1:
+			return saslStatusOK, []byte(`realm="h",nonce="abc",qop="auth-int,auth-conf"`), true
+		case 2:
+			if !strings.Contains(string(payload), "qop=auth-int") {
+				t.Errorf("chose something other than auth-int: %s", payload)
+			}
+			return saslStatusComplete, nil, true
+		}
+		return 0, nil, false
+	})
+	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
+	framed, err := saslDigestMD5Handshake(conn, token, "", allAllowed)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	defer framed.Close()
+	if framed.Protection() != ProtectionIntegrity {
+		t.Fatalf("protection = %s, want integrity", framed.Protection())
+	}
 }

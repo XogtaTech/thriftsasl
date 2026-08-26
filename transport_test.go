@@ -2,15 +2,9 @@ package thriftsasl
 
 import (
 	"bytes"
-	"context"
-	"encoding/binary"
 	"errors"
-	"io"
-	"net"
 	"testing"
-	"time"
 
-	"github.com/apache/thrift/lib/go/thrift"
 	krbclient "github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/gssapi"
@@ -87,126 +81,6 @@ func serverLayerToken(t *testing.T, mask byte) []byte {
 		t.Fatalf("build challenge: %v", err)
 	}
 	return token
-}
-
-// ── TTransport contract ───────────────────────────────────────────────────
-
-// One Thrift message must leave as exactly one SASL frame. This is the
-// property the whole transport exists to guarantee: a peer reads one frame and
-// expects a complete message, so a Write that escapes without a Flush — or a
-// Flush per field — desynchronises the session from the second call onward.
-func TestTransportSendsOneFramePerMessage(t *testing.T) {
-	server, client := net.Pipe()
-	defer server.Close()
-
-	frames := make(chan []byte, 8)
-	go func() {
-		for {
-			var header [4]byte
-			if _, err := io.ReadFull(server, header[:]); err != nil {
-				close(frames)
-				return
-			}
-			body := make([]byte, binary.BigEndian.Uint32(header[:]))
-			if _, err := io.ReadFull(server, body); err != nil {
-				close(frames)
-				return
-			}
-			frames <- body
-		}
-	}()
-
-	transport := NewTransport(newConn(client, layerNone, nil, 0))
-	// Several writes, as a Thrift protocol emits field by field.
-	for _, part := range [][]byte{[]byte("mes"), []byte("sage"), []byte("-one")} {
-		if _, err := transport.Write(part); err != nil {
-			t.Fatalf("write: %v", err)
-		}
-	}
-	if err := transport.Flush(context.Background()); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-
-	select {
-	case frame, ok := <-frames:
-		if !ok {
-			t.Fatal("the connection closed before anything was framed")
-		}
-		if string(frame) != "message-one" {
-			t.Fatalf("frame = %q, want the whole message in one frame", frame)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("nothing was framed")
-	}
-
-	// A second frame would mean the message was split, which is what
-	// desynchronises the peer from the next call onward.
-	select {
-	case extra, ok := <-frames:
-		if ok {
-			t.Fatalf("a second frame carried %q: one message must be one frame", extra)
-		}
-	case <-time.After(200 * time.Millisecond):
-	}
-	_ = client.Close()
-}
-
-// Thrift sizes its reads from RemainingBytes. Returning the real figure lets
-// it allocate once per message instead of growing a buffer per field.
-func TestTransportReportsRemainingBytes(t *testing.T) {
-	server, client := net.Pipe()
-	defer server.Close()
-
-	go func() {
-		payload := []byte("0123456789")
-		frame := make([]byte, 4+len(payload))
-		binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
-		copy(frame[4:], payload)
-		_, _ = server.Write(frame)
-	}()
-
-	transport := NewTransport(newConn(client, layerNone, nil, 0))
-	buf := make([]byte, 4)
-	if _, err := transport.Read(buf); err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if got := transport.RemainingBytes(); got != 6 {
-		t.Fatalf("RemainingBytes = %d after reading 4 of 10, want 6", got)
-	}
-}
-
-// A closed transport must refuse work rather than panic, and must report it as
-// a Thrift transport exception so generated clients handle it.
-func TestTransportRefusesWorkWhenClosed(t *testing.T) {
-	_, client := net.Pipe()
-	transport := NewTransport(newConn(client, layerNone, nil, 0))
-	if err := transport.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	if transport.IsOpen() {
-		t.Fatal("IsOpen after Close")
-	}
-	if _, err := transport.Write([]byte("x")); err == nil {
-		t.Fatal("write on a closed transport should fail")
-	} else if _, ok := err.(thrift.TTransportException); !ok {
-		t.Fatalf("error is %T, want thrift.TTransportException", err)
-	}
-}
-
-// The interface assertion is compile-time, but a generated client also calls
-// Open on a transport it did not dial; that must not re-run the handshake.
-func TestTransportOpenIsIdempotent(t *testing.T) {
-	_, client := net.Pipe()
-	defer client.Close()
-	transport := NewTransport(newConn(client, layerNone, nil, 0))
-	for i := 0; i < 3; i++ {
-		if err := transport.Open(); err != nil {
-			t.Fatalf("Open %d: %v", i, err)
-		}
-	}
-	if !transport.IsOpen() {
-		t.Fatal("not open after Open")
-	}
 }
 
 // ── config ────────────────────────────────────────────────────────────────

@@ -118,6 +118,11 @@ type Config struct {
 	// being dialed, matching Hadoop's own convention.
 	ServicePrincipal string
 
+	// DigestURI overrides the digest-uri sent on the delegation-token path.
+	// Empty means HadoopDigestURI, which is what every Hadoop service expects;
+	// set it only for a peer that is not Hadoop.
+	DigestURI string
+
 	// Allowed restricts which protection levels may be negotiated. Empty
 	// means any level the server offers, strongest first.
 	//
@@ -353,7 +358,7 @@ func handshakeDigest(ctx context.Context, conn net.Conn, cfg Config, host string
 	}()
 
 	framed, err := saslDigestMD5Handshake(conn, cfg.Token,
-		cfg.serviceName(), host, cfg.allowedMask())
+		cfg.DigestURI, cfg.allowedMask())
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 handshake: %w", ctx.Err())

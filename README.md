@@ -79,6 +79,23 @@ what Hadoop chose. The server's `rspauth` is verified, so the exchange stays
 mutual: a peer that cannot compute it does not hold the token's password and is
 not the service it claims to be.
 
+One Hadoop quirk is worth knowing about, because it looks like a bug in your
+client. RFC 2831 defines `digest-uri` as `service/host`, so the obvious value
+for a metastore is `hive/metastore.example`. Hadoop does not use it. Its SASL
+server is built with a nil protocol and the server name `"default"`, and Java
+renders that pair as the literal string `null/default` — the word "null" is
+there because a null reference was concatenated. Hadoop's own client does the
+same, so the two agree and nothing looks odd from inside Java. Send the
+correct-looking URI and you get:
+
+```
+DIGEST-MD5: digest response format violation. Mismatched URI:
+hive/localhost; expecting: null/default
+```
+
+This package sends `null/default` by default, which is the `HadoopDigestURI`
+constant. `Config.DigestURI` overrides it for a peer that is not Hadoop.
+
 ## Protection levels
 
 SASL negotiates a security layer. On Hadoop that is exactly what
@@ -191,6 +208,21 @@ interleave bytes into the same frame. Give each goroutine its own connection.
 - Exercised against a KDC-backed Hive Metastore at all three protection
   levels, with sustained multi-call sessions, alongside a Java client as a
   control so a failure can be attributed to this code rather than the fixture.
+  The delegation-token path runs there too, against a token the metastore
+  actually minted, at `auth` and `auth-int` — a privacy cluster offers only
+  `auth-conf`, which is declined as described above, and the run records the
+  skip by name rather than passing quietly.
+
+  Three defects survived the RFC reading and the fakes, and only the live
+  server found them. The client must acknowledge `rspauth` with `COMPLETE`,
+  not `OK` — Thrift sends `sasl.isComplete() ? COMPLETE : OK`, and answering
+  `OK` leaves both ends blocked on a read until a timeout fires, with nothing
+  logged on either side. The `digest-uri` is the `null/default` above. And
+  `auth-conf` has to be declined when the level is *chosen*: declining after
+  the response is already on the wire makes the server reply "No cipher
+  specified", which describes a broken client rather than a policy decision
+  and gives the caller nothing to test for. Each is now pinned by a test that
+  fails when the behaviour is reverted.
 - **Encryption types are covered.** Both layers round-trip under every type
   gokrb5 implements — `aes128/256-cts-hmac-sha1-96`, the RFC 8009 SHA-2 types
   `aes128-cts-hmac-sha256-128` and `aes256-cts-hmac-sha384-192`,

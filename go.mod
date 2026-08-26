@@ -1,6 +1,6 @@
 module github.com/xogtatech/thriftsasl
 
-go 1.26.5
+go 1.25
 
 require (
 	github.com/apache/thrift v0.24.0

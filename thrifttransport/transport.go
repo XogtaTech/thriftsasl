@@ -1,4 +1,4 @@
-package thriftsasl
+package thrifttransport
 
 import (
 	"context"
@@ -6,9 +6,10 @@ import (
 	"net"
 
 	"github.com/apache/thrift/lib/go/thrift"
+	"github.com/xogtatech/thriftsasl"
 )
 
-// Transport adapts a Conn to apache/thrift's TTransport, so a generated client
+// Transport adapts a thriftsasl.Conn to apache/thrift's TTransport, so a generated client
 // can use it unchanged.
 //
 // The adapter exists for one reason worth stating plainly: TSaslTransport
@@ -18,21 +19,21 @@ import (
 // the first call. Binding Flush to the transport contract makes that correct
 // by construction rather than correct if remembered.
 type Transport struct {
-	conn *Conn
+	conn *thriftsasl.Conn
 	open bool
 }
 
 var _ thrift.TTransport = (*Transport)(nil)
 
 // NewTransport wraps an already-negotiated Conn.
-func NewTransport(conn *Conn) *Transport {
+func NewTransport(conn *thriftsasl.Conn) *Transport {
 	return &Transport{conn: conn, open: conn != nil}
 }
 
 // DialTransport connects, authenticates, and returns a ready TTransport. This
 // is the entry point most callers want.
-func DialTransport(ctx context.Context, addr string, cfg Config) (*Transport, error) {
-	conn, err := Dial(ctx, addr, cfg)
+func DialTransport(ctx context.Context, addr string, cfg thriftsasl.Config) (*Transport, error) {
+	conn, err := thriftsasl.Dial(ctx, addr, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -42,9 +43,9 @@ func DialTransport(ctx context.Context, addr string, cfg Config) (*Transport, er
 // Protection reports the security layer that was negotiated. Worth logging at
 // startup: it is the difference between a connection an operator believes is
 // encrypted and one that merely authenticated.
-func (t *Transport) Protection() Protection {
+func (t *Transport) Protection() thriftsasl.Protection {
 	if t.conn == nil {
-		return ProtectionAuth
+		return thriftsasl.ProtectionAuth
 	}
 	return t.conn.Protection()
 }
@@ -121,7 +122,7 @@ func (t *Transport) RemainingBytes() uint64 {
 	if t.conn == nil {
 		return 0
 	}
-	return t.conn.remaining()
+	return t.conn.Remaining()
 }
 
 // String makes a transport identifiable in a log line.

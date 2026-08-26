@@ -30,10 +30,8 @@ const digestMechanism = "DIGEST-MD5"
 type digestState struct {
 	username string
 	password string
-	// service and host form the digest-uri the server expects. For a Thrift
-	// service Hadoop uses the SPN's service name, so "hive/metastore.example".
-	service string
-	host    string
+	// uri is the digest-uri the server expects. See HadoopDigestURI.
+	uri string
 
 	realm  string
 	nonce  string
@@ -86,13 +84,23 @@ func (d *digestState) respond(challenge []byte, allowed byte) ([]byte, error) {
 		// A challenge with no qop directive means auth, per RFC 2831 §2.1.1.
 		offered = layerNone
 	}
+	// auth-conf is declined here, at selection, rather than after the response
+	// has gone out. Choosing it and then refusing to carry a cipher directive
+	// makes the server answer "No cipher specified", which describes a
+	// malformed client rather than a deliberate policy — and it arrives too
+	// late for a caller to fall back. Declining now yields ErrQOPUnsupported,
+	// which a caller can test for.
+	//
+	// A peer offering auth-conf alongside auth-int gets auth-int: it named both
+	// as acceptable, so the strongest level this mechanism can safely carry is
+	// the right one.
 	switch permitted := offered & allowed; {
-	case permitted&layerConf != 0:
-		d.qop = "auth-conf"
 	case permitted&layerIntegrity != 0:
 		d.qop = "auth-int"
 	case permitted&layerNone != 0:
 		d.qop = "auth"
+	case permitted&layerConf != 0:
+		return nil, errDigestConf
 	default:
 		return nil, fmt.Errorf(
 			"thriftsasl: peer offers SASL protection %s over DIGEST-MD5, none of "+
@@ -148,8 +156,29 @@ func (d *digestState) verify(payload []byte) error {
 }
 
 func (d *digestState) digestURI() string {
-	return d.service + "/" + d.host
+	if d.uri == "" {
+		return HadoopDigestURI
+	}
+	return d.uri
 }
+
+// HadoopDigestURI is the digest-uri every Hadoop service expects over
+// DIGEST-MD5, and it is the literal string "null/default".
+//
+// RFC 2831 defines digest-uri as service/host, and every instinct says to build
+// it from the endpoint being called — "hive/metastore.example". Hadoop does not.
+// SaslRpcServer creates its SASL server with a nil protocol and the server name
+// "default", and Java renders that pair as "null/default": the word "null" is
+// there because a null reference was concatenated into a string. The client
+// half of Hadoop does the same, so the two agree and the oddity is invisible
+// from inside Java.
+//
+// A client that sends the correct-looking URI is rejected with "DIGEST-MD5:
+// digest response format violation. Mismatched URI: hive/localhost; expecting:
+// null/default", which reads like a client bug and is not one.
+//
+// Set Config.DigestURI to override it for a non-Hadoop peer.
+const HadoopDigestURI = "null/default"
 
 // computeA1 is A1 from RFC 2831 §2.1.2.1, kept as a string of octets because
 // the integrity and privacy keys are derived from its raw MD5.
@@ -247,7 +276,7 @@ func digestMAC(key []byte, seq uint32, message []byte) []byte {
 // the server then challenges. Sending a token where the server expects nothing
 // is rejected as a malformed challenge, which reads like a credential problem.
 func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
-	service, host string, allowed byte) (*Conn, error) {
+	uri string, allowed byte) (*Conn, error) {
 
 	if err := token.validate(); err != nil {
 		return nil, err
@@ -255,8 +284,7 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 	state := &digestState{
 		username: token.username(),
 		password: token.secret(),
-		service:  service,
-		host:     host,
+		uri:      uri,
 	}
 
 	if err := writeSaslMessage(conn, saslStatusStart, []byte(digestMechanism)); err != nil {
@@ -303,12 +331,16 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 				}
 				continue
 			}
-			// The server's rspauth. Answering with an empty OK is what lets it
-			// send COMPLETE, exactly as in the GSSAPI flow.
+			// The server's rspauth. Once it verifies the mechanism is
+			// finished, and Thrift signals that with COMPLETE rather than OK —
+			// TSaslTransport sends `sasl.isComplete() ? COMPLETE : OK`. Sending
+			// OK here leaves the server waiting for a message that never comes,
+			// and the handshake dies on the client's timeout with nothing in
+			// the log to say why.
 			if err := state.verify(payload); err != nil {
 				return nil, err
 			}
-			if err := writeSaslMessage(conn, saslStatusOK, nil); err != nil {
+			if err := writeSaslMessage(conn, saslStatusComplete, nil); err != nil {
 				return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 acknowledgement: %w", err)
 			}
 
@@ -319,6 +351,16 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 	return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 negotiation did not complete")
 }
 
+// errDigestConf declines DIGEST-MD5 confidentiality.
+//
+// RFC 2831 privacy is RC4 or DES/3DES — ciphers that should not be carrying
+// anyone's data, and which RFC 6331 cites in moving the mechanism to Historic.
+// Refusing is a deliberate choice, not an omission: a delegation token against
+// a privacy cluster should be replaced by Kerberos, where auth-conf is AES.
+var errDigestConf = fmt.Errorf(
+	"thriftsasl: the peer requires auth-conf over DIGEST-MD5, whose ciphers are "+
+		"RC4 and DES — use Kerberos for this endpoint: %w", ErrQOPUnsupported)
+
 // layer maps the negotiated qop onto the transport's protection value.
 func (d *digestState) layer() (byte, error) {
 	switch d.qop {
@@ -327,15 +369,9 @@ func (d *digestState) layer() (byte, error) {
 	case "auth-int":
 		return layerIntegrity, nil
 	case "auth-conf":
-		// RFC 2831 confidentiality is RC4 or DES/3DES — ciphers that should
-		// not be carrying anyone's data in 2020s infrastructure, and which
-		// RFC 6331 cites in moving the mechanism to Historic. Refusing is a
-		// deliberate choice, not an omission: a delegation token on a privacy
-		// cluster should be replaced by Kerberos, where auth-conf is AES.
-		return 0, fmt.Errorf(
-			"thriftsasl: the peer requires auth-conf over DIGEST-MD5, whose "+
-				"ciphers are RC4 and DES — use Kerberos for this endpoint: %w",
-			ErrQOPUnsupported)
+		// Unreachable: respond declines auth-conf before selecting it. Kept so
+		// the invariant holds if another caller ever sets qop directly.
+		return 0, errDigestConf
 	default:
 		return 0, fmt.Errorf("thriftsasl: unknown DIGEST-MD5 qop %q", d.qop)
 	}

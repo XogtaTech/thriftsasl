@@ -292,9 +292,9 @@ func isWrapToken(payload []byte) bool {
 // Protection reports the security layer negotiated for this connection.
 func (conn *Conn) Protection() Protection { return Protection(conn.layer) }
 
-// remaining reports how much of the current inbound frame is unread, so a
+// Remaining reports how much of the current inbound frame is unread, so a
 // Thrift transport can size its reads instead of growing a buffer per field.
-func (conn *Conn) remaining() uint64 {
+func (conn *Conn) Remaining() uint64 {
 	if conn.offset >= len(conn.buf) {
 		return 0
 	}
