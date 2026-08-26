@@ -1,0 +1,125 @@
+# thriftsasl
+
+Thrift's SASL transport, with Kerberos, in pure Go.
+
+Apache Thrift's Go runtime has no SASL transport. That means a Go program
+cannot talk to a kerberized Hive Metastore, HiveServer2, or anything else
+fronted by `TSaslTransport` — the connection authenticates, then the first RPC
+goes nowhere. The usual answer is [gosasl][gosasl], which reaches GSSAPI
+through cgo and wants `libkrb5-dev` or Heimdal headers at build time; that is
+also how `gohive` gets there.
+
+This package needs neither. Authentication runs on [gokrb5][gokrb5], so
+`CGO_ENABLED=0` still produces a static binary.
+
+It implements the **transport**, not Thrift. Bring your own generated code and
+`apache/thrift`'s protocol.
+
+[gosasl]: https://github.com/beltran/gosasl
+[gokrb5]: https://github.com/jcmturner/gokrb5
+
+## Install
+
+```
+go get github.com/xogtatech/thriftsasl
+```
+
+## Use
+
+```go
+transport, err := thriftsasl.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
+    Client:           krbClient, // a logged-in *gokrb5 client.Client
+    ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
+})
+if err != nil {
+    return err
+}
+defer transport.Close()
+
+protocol := thrift.NewTBinaryProtocolConf(transport, nil)
+client := hive.NewThriftHiveMetastoreClient(
+    thrift.NewTStandardClient(protocol, protocol))
+
+id, err := client.GetCurrentNotificationEventId(ctx)
+```
+
+`_HOST` in the service principal is replaced with the host being dialed, the
+same convention Hadoop uses.
+
+## Protection levels
+
+SASL negotiates a security layer. On Hadoop that is exactly what
+`hadoop.rpc.protection` selects:
+
+| `hadoop.rpc.protection` | SASL | what it does |
+|---|---|---|
+| `authentication` | `auth` | authenticates the connection |
+| `integrity` | `auth-int` | signs every message |
+| `privacy` | `auth-conf` | encrypts every message |
+
+All three are implemented. The server offers a set and the client picks one of
+them; by default the strongest both ends support. Picking one the server did
+not offer is what produces Java's famously unhelpful
+
+```
+javax.security.sasl.SaslException: No common protection layer between client and server
+```
+
+which names neither the side at fault nor the setting to change. When that
+happens here, the error says what the server requires.
+
+Constrain the choice when a weaker layer would be a policy violation rather
+than a preference — a client that silently accepts `authentication` against a
+cluster meant to be encrypted has quietly downgraded itself:
+
+```go
+cfg := thriftsasl.Config{
+    Client:           krbClient,
+    ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
+    Allowed:          []thriftsasl.Protection{thriftsasl.ProtectionPrivacy},
+}
+```
+
+`Transport.Protection()` reports what was actually negotiated. It is worth
+logging at startup: it is the difference between a connection an operator
+believes is encrypted and one that merely authenticated.
+
+## Notes for anyone reading the code
+
+**One message, one frame.** `TSaslTransport` frames per message, so the peer
+reads one frame and expects a complete message. Splitting a message across
+frames does not fail where it happens — the peer answers the first frame and
+the session desynchronises from the *next* call. The `TTransport` binds this
+to Thrift's own `Flush`, so it is correct by construction rather than correct
+if remembered. Use `Transport`, not the bare `Conn`, unless you are doing the
+framing yourself.
+
+**Faults surface on the second call.** Under `auth-int` and `auth-conf` every
+message is wrapped individually and carries a sequence number. A single-call
+test stays green through most of the bugs this code exists to avoid.
+
+**Sealed wrap tokens are implemented here.** gokrb5 builds only the unsealed
+RFC 4121 layout — `header || plaintext || checksum` — and never sets the Sealed
+flag, so `auth-conf` needs [RFC 4121 §4.2.4][rfc4121] tokens built directly:
+the 16-octet header is appended to the plaintext, the whole thing is encrypted,
+and the result is rotated right by `RRC + EC`. A peer's rotation is undone on
+receive, because MIT and Java do not both choose `RRC = 0`.
+
+[rfc4121]: https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.4
+
+## Status and limits
+
+- **GSSAPI only.** No `PLAIN`, `DIGEST-MD5`, or `CRAM-MD5`.
+- **Client side only.** There is no SASL server transport here.
+- Exercised against a KDC-backed Hive Metastore at all three protection
+  levels, with sustained multi-call sessions, alongside a Java client as a
+  control so a failure can be attributed to this code rather than the fixture.
+- **Encryption types are not exhaustively covered.** Wrap-token geometry
+  derives from the session key's HMAC length, and testing has been against
+  `aes256-cts-hmac-sha1-96`. A SHA-2 session key
+  (`aes*-cts-hmac-sha256/384`) changes that length and is untested. Reports
+  welcome, ideally with the etype your KDC issues.
+
+## License
+
+Apache 2.0.
