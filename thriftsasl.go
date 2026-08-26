@@ -53,6 +53,7 @@ import (
 	"time"
 
 	krbclient "github.com/jcmturner/gokrb5/v8/client"
+	krbtypes "github.com/jcmturner/gokrb5/v8/types"
 )
 
 // MechanismGSSAPI is the only SASL mechanism this package implements. It is
@@ -122,6 +123,14 @@ func (c Config) validate() error {
 	if c.Client == nil {
 		return errors.New("thriftsasl: a Kerberos client is required")
 	}
+	if c.Client.Credentials == nil {
+		// gokrb5 dereferences its ticket cache without checking, so a
+		// zero-value or never-logged-in client segfaults deep inside the
+		// handshake. Catch the common mistake here, where the message can say
+		// what to do about it.
+		return errors.New("thriftsasl: the Kerberos client is not logged in " +
+			"(build it with client.NewWithKeytab, NewWithPassword or NewFromCCache)")
+	}
 	if strings.TrimSpace(c.ServicePrincipal) == "" {
 		return errors.New("thriftsasl: a service principal is required")
 	}
@@ -169,7 +178,7 @@ func Dial(ctx context.Context, addr string, cfg Config) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("thriftsasl: dial %s: %w", addr, err)
 	}
-	conn, err := Handshake(raw, addr, cfg)
+	conn, err := Handshake(ctx, raw, addr, cfg)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -183,25 +192,100 @@ func Dial(ctx context.Context, addr string, cfg Config) (*Conn, error) {
 // dialer with its own policy — and Dial otherwise. addr supplies the host for
 // _HOST resolution in the service principal; it need not be where the
 // connection actually points.
-func Handshake(conn net.Conn, addr string, cfg Config) (*Conn, error) {
+func Handshake(ctx context.Context, conn net.Conn, addr string, cfg Config) (*Conn, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	if deadline := cfg.timeout(); deadline > 0 {
-		_ = conn.SetDeadline(time.Now().Add(deadline))
-	}
 
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
+	// Bound the negotiation by whichever of the two the caller actually set.
+	// A hung peer during negotiation is otherwise unbounded: the exchange has
+	// no request/response structure a caller could time out around.
+	deadline := time.Now().Add(cfg.timeout())
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
 	}
-	framed, err := saslGSSAPIHandshake(conn, MechanismGSSAPI,
-		kerberosInitToken(cfg.Client, cfg.ServicePrincipal, host), cfg.allowedMask())
+	_ = conn.SetDeadline(deadline)
+
+	framed, err := handshakeWithToken(ctx, conn,
+		guardInitToken(kerberosInitToken(cfg.Client, cfg.ServicePrincipal, resolveHost(addr))),
+		cfg.allowedMask())
 	if err != nil {
 		return nil, err
 	}
 	// The handshake deadline must not outlive the handshake, or the first slow
-	// call inherits it.
+	// call inherits it. Callers set their own through Conn.SetDeadline.
 	_ = conn.SetDeadline(time.Time{})
 	return framed, nil
+}
+
+// resolveHost extracts the host for _HOST substitution in the service
+// principal.
+//
+// Hadoop resolves _HOST to a hostname, and a Kerberos principal built around a
+// bare IP will not match the server's keytab. So when the address is a literal
+// IP — as it is behind a load balancer, in a test, or with a hardcoded
+// endpoint — a reverse lookup is attempted, matching what Hadoop's SecurityUtil
+// does. If that fails the literal is used, which produces a clear Kerberos
+// error rather than a silently wrong principal.
+func resolveHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if net.ParseIP(host) == nil {
+		return host
+	}
+	names, err := net.LookupAddr(host)
+	if err != nil || len(names) == 0 {
+		return host
+	}
+	return strings.TrimSuffix(names[0], ".")
+}
+
+// handshakeWithToken runs the negotiation under a context, so cancellation
+// unblocks a socket read a deadline alone cannot interrupt promptly.
+//
+// Split from Handshake so it can be exercised without a KDC: the failure this
+// guards — a peer that accepts the connection and then says nothing — has
+// nothing to do with Kerberos.
+func handshakeWithToken(ctx context.Context, conn net.Conn,
+	initToken initTokenFunc, allowed byte) (*Conn, error) {
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			// Force any in-flight read to return immediately.
+			_ = conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	framed, err := saslGSSAPIHandshake(conn, MechanismGSSAPI, initToken, allowed)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("thriftsasl: SASL handshake: %w", ctx.Err())
+		}
+		return nil, err
+	}
+	return framed, nil
+}
+
+// guardInitToken converts a panic from the Kerberos library into an error.
+//
+// Defensive rather than decorative: gokrb5 dereferences unset state in more
+// than one place, and a library has no business taking down a caller's process
+// because a credential was not what it expected. Config.validate catches the
+// common case; this catches the rest.
+func guardInitToken(next initTokenFunc) initTokenFunc {
+	return func() (token []byte, key krbtypes.EncryptionKey, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("thriftsasl: the Kerberos client could not issue a "+
+					"service ticket (is it logged in, and is the SPN right?): %v", r)
+			}
+		}()
+		return next()
+	}
 }

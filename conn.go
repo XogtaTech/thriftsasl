@@ -6,12 +6,21 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/jcmturner/gokrb5/v8/gssapi"
 	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
 	krbtypes "github.com/jcmturner/gokrb5/v8/types"
 )
 
+// Conn is a net.Conn that frames per message and applies the negotiated SASL
+// security layer to each one.
+//
+// It is NOT safe for concurrent use, and deliberately so: a Thrift session is a
+// request/response sequence over one connection, and a second goroutine writing
+// mid-message would interleave bytes into the same frame. Give each goroutine
+// its own connection. Close is the exception — it is safe to call from
+// anywhere, and more than once.
 type Conn struct {
 	net.Conn
 	wbuf   []byte // outgoing message buffer; Flush frames it
@@ -22,10 +31,44 @@ type Conn struct {
 	layer      byte
 	sessionKey krbtypes.EncryptionKey
 	sendSeq    uint64
+	recvSeq    uint64
+
+	// peerMaxBuf is the largest frame the peer said it would accept, from the
+	// security-layer negotiation. Zero means it did not say.
+	peerMaxBuf uint32
+
+	// failed latches a protocol or cryptographic failure. A stream that has
+	// desynchronised or failed verification cannot be recovered by reading
+	// further — every later frame is parsed from the wrong offset — so the
+	// connection refuses work rather than emitting plausible garbage.
+	failed error
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func newConn(conn net.Conn, layer byte, sessionKey *krbtypes.EncryptionKey) *Conn {
-	framed := &Conn{Conn: conn, layer: layer}
+// Fail marks the connection unusable. Exported state is deliberate: a caller
+// that detects corruption above this layer should be able to stop the
+// connection being reused from a pool.
+func (conn *Conn) Fail(err error) {
+	if conn.failed == nil {
+		conn.failed = err
+	}
+}
+
+// Err reports the failure that poisoned the connection, if any.
+func (conn *Conn) Err() error { return conn.failed }
+
+// Close closes the underlying connection exactly once, so a generated client
+// that closes in both a defer and an error path does not see a spurious
+// "use of closed network connection".
+func (conn *Conn) Close() error {
+	conn.closeOnce.Do(func() { conn.closeErr = conn.Conn.Close() })
+	return conn.closeErr
+}
+
+func newConn(conn net.Conn, layer byte, sessionKey *krbtypes.EncryptionKey, peerMaxBuf uint32) *Conn {
+	framed := &Conn{Conn: conn, layer: layer, peerMaxBuf: peerMaxBuf}
 	if sessionKey != nil {
 		framed.sessionKey = *sessionKey
 	}
@@ -79,13 +122,45 @@ func (conn *Conn) unwrap(frame []byte) ([]byte, error) {
 	if _, err := token.Verify(conn.sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL); err != nil {
 		return nil, fmt.Errorf("thriftsasl: unverifiable frame from the peer: %w", err)
 	}
+	if err := conn.checkRecvSeq(token.SndSeqNum); err != nil {
+		return nil, err
+	}
 	return token.Payload, nil
 }
 
+// checkRecvSeq enforces that the peer's frames arrive in order.
+//
+// The checksum proves a frame was produced by the peer; it does not prove the
+// frame belongs *here*. Without a sequence check an attacker who can reorder
+// or replay TCP segments can replay a previously valid frame — a duplicated
+// response, or an old one substituted for a new one — and every signature
+// still verifies. Checking the counter is the difference between "this came
+// from the peer" and "this is the peer's next message", and it is why RFC 4121
+// carries the field at all.
+func (conn *Conn) checkRecvSeq(got uint64) error {
+	conn.recvSeq++
+	if got != conn.recvSeq {
+		// Tolerate a peer that starts its counter at zero rather than one:
+		// implementations differ on the first value, and only the *sequence*
+		// matters. Re-base once, on the first frame only.
+		if conn.recvSeq == 1 && got == 0 {
+			conn.recvSeq = 0
+			return nil
+		}
+		return fmt.Errorf(
+			"thriftsasl: frame carries sequence %d, expected %d — the stream has "+
+				"been reordered, replayed or truncated", got, conn.recvSeq)
+	}
+	return nil
+}
+
 func (conn *Conn) Read(p []byte) (int, error) {
+	if conn.failed != nil {
+		return 0, conn.failed
+	}
 	if conn.offset >= len(conn.buf) {
 		if debugSASL() {
-			fmt.Fprintln(os.Stderr, "artio-sasl: frame read: awaiting frame")
+			fmt.Fprintln(os.Stderr, "thriftsasl: frame read: awaiting frame")
 		}
 		var header [4]byte
 		if _, err := io.ReadFull(conn.Conn, header[:]); err != nil {
@@ -93,7 +168,10 @@ func (conn *Conn) Read(p []byte) (int, error) {
 		}
 		length := binary.BigEndian.Uint32(header[:])
 		if length > maxSASLFrame {
-			return 0, fmt.Errorf("thriftsasl: SASL frame length %d exceeds %d", length, maxSASLFrame)
+			err := fmt.Errorf("thriftsasl: peer announced a %d-byte frame, over the %d-byte cap",
+				length, maxSASLFrame)
+			conn.Fail(err)
+			return 0, err
 		}
 		conn.buf = make([]byte, length)
 		conn.offset = 0
@@ -104,6 +182,10 @@ func (conn *Conn) Read(p []byte) (int, error) {
 		plain, err := conn.unwrap(conn.buf)
 		if err != nil {
 			conn.buf = nil
+			// The frame is unusable and its bytes are already consumed, so the
+			// stream cannot be resynchronised. Latch rather than let the next
+			// read parse a header out of the middle of a message.
+			conn.Fail(err)
 			return 0, err
 		}
 		conn.buf = plain
@@ -111,7 +193,7 @@ func (conn *Conn) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if debugSASL() {
-			fmt.Fprintf(os.Stderr, "artio-sasl: frame read %d bytes head=% x\n",
+			fmt.Fprintf(os.Stderr, "thriftsasl: frame read %d bytes head=% x\n",
 				len(conn.buf), conn.buf[:min(len(conn.buf), 8)])
 		}
 	}
@@ -134,18 +216,32 @@ func (conn *Conn) Write(p []byte) (int, error) {
 
 // Flush emits all buffered bytes as exactly one length-prefixed frame.
 func (conn *Conn) Flush() error {
+	if conn.failed != nil {
+		return conn.failed
+	}
 	if len(conn.wbuf) == 0 {
 		return nil
 	}
 	if debugSASL() {
-		fmt.Fprintf(os.Stderr, "artio-sasl: frame flush %d bytes\n", len(conn.wbuf))
-	}
-	if len(conn.wbuf) > maxSASLFrame {
-		return fmt.Errorf("thriftsasl: SASL frame of %d bytes exceeds %d", len(conn.wbuf), maxSASLFrame)
+		fmt.Fprintf(os.Stderr, "thriftsasl: frame flush %d bytes\n", len(conn.wbuf))
 	}
 	body, err := conn.wrap(conn.wbuf)
 	if err != nil {
 		return err
+	}
+	// Check the wrapped length, not the payload: sealing adds a header and
+	// padding, so a payload just under the cap can produce a frame just over
+	// it. The peer sizes its read buffer from the announced length, so an
+	// oversized frame is refused rather than sent and rejected opaquely.
+	if len(body) > maxSASLFrame {
+		return fmt.Errorf("thriftsasl: message wraps to %d bytes, over the %d-byte cap",
+			len(body), maxSASLFrame)
+	}
+	if conn.peerMaxBuf > 0 && uint32(len(body)) > conn.peerMaxBuf {
+		return fmt.Errorf(
+			"thriftsasl: message wraps to %d bytes but the peer accepts at most %d "+
+				"(its SASL maximum buffer) — send it in smaller calls",
+			len(body), conn.peerMaxBuf)
 	}
 	frame := make([]byte, 4+len(body))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(body)))

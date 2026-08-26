@@ -107,6 +107,43 @@ receive, because MIT and Java do not both choose `RRC = 0`.
 
 [rfc4121]: https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.4
 
+## What it defends against
+
+Not everything here is about getting a call through. These are the failures
+that show up later, in production, on someone else's cluster:
+
+- **Replayed and reordered frames are rejected.** A verified checksum proves a
+  frame came from the peer; it does not prove the frame belongs *here*.
+  Without a sequence check, anyone able to reorder or replay TCP segments can
+  re-deliver a previously valid frame — a duplicated response, or a stale one
+  substituted for the current answer — and every signature still verifies.
+- **A failed frame poisons the connection.** Its bytes are already off the
+  socket, so the stream cannot be resynchronised; the next read would parse a
+  header out of the middle of a message. The connection refuses further work
+  instead of producing plausible garbage.
+- **Oversized messages are refused locally.** The peer announces the largest
+  frame it will accept during negotiation. Exceeding it fails on the far side
+  with something unhelpful, or simply hangs; here the error names the limit.
+- **An unusable credential is an error, not a crash.** gokrb5 dereferences its
+  ticket cache unguarded, so a client that was never logged in segfaults deep
+  in the handshake. That is caught, and a panic anywhere else in the Kerberos
+  path becomes an error rather than taking the process down.
+- **Cancellation works.** The negotiation has no request/response structure to
+  time out around, so a peer that accepts a connection and then says nothing
+  would otherwise hang until the deadline.
+- **`_HOST` resolves like Hadoop's.** A principal built around a bare IP will
+  not match the server's keytab, so a literal address is reverse-resolved the
+  way `SecurityUtil` does.
+
+Each of these has a test that fails when the guard is removed — including the
+two whose failure mode is a hang rather than an error, which are
+deadline-bounded so they report rather than stall.
+
+`Conn` is not safe for concurrent use: a Thrift session is a request/response
+sequence over one connection, and a second goroutine writing mid-message would
+interleave bytes into the same frame. Give each goroutine its own connection.
+`Close` is the exception, and is idempotent.
+
 ## Status and limits
 
 - **GSSAPI only.** No `PLAIN`, `DIGEST-MD5`, or `CRAM-MD5`.

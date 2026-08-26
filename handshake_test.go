@@ -172,7 +172,7 @@ func TestFrameConnRoundTripsLargePayload(t *testing.T) {
 		_, _ = server.Write(response)
 	}()
 
-	framed := newConn(clientConn, layerNone, nil)
+	framed := newConn(clientConn, layerNone, nil, 0)
 	defer framed.Close()
 	if n, err := framed.Write(payload); err != nil || n != len(payload) {
 		t.Fatalf("write: n=%d err=%v", n, err)
@@ -200,11 +200,20 @@ func TestFrameConnRejectsImplausibleLength(t *testing.T) {
 	defer clientConn.Close()
 	defer server.Close()
 
-	framed := newConn(clientConn, layerNone, nil)
+	framed := newConn(clientConn, layerNone, nil, 0)
 	defer framed.Close()
 	buf := make([]byte, 16)
-	if _, err := framed.Read(buf); err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("expected oversized frame refusal, got %v", err)
+	err := framed.Read
+	if _, e := err(buf); e == nil || !strings.Contains(e.Error(), "over the") {
+		t.Fatalf("expected oversized frame refusal, got %v", e)
+	}
+	// An announced length that large means the stream is not what we think it
+	// is, so the connection must not be reused.
+	if framed.Err() == nil {
+		t.Fatal("an implausible frame length should poison the connection")
+	}
+	if _, e := framed.Read(buf); e == nil {
+		t.Fatal("a poisoned connection should refuse further reads")
 	}
 }
 

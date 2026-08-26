@@ -28,6 +28,10 @@ const (
 	maxSASLRounds           = 10      // GSSAPI needs at most three; bound anyway
 )
 
+// initTokenFunc produces the client's first GSSAPI token and the session key
+// the security layer will be wrapped under.
+type initTokenFunc = func() ([]byte, krbtypes.EncryptionKey, error)
+
 // saslGSSAPIHandshake runs the TSaslTransport negotiation and returns the
 // connection wrapped so every later message is framed and, if a security layer
 // was negotiated, wrapped.
@@ -67,6 +71,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 	step("sent OK initToken len=%d", len(token))
 
 	layer := layerNone
+	var peerMaxBuf uint32
 	for round := 0; round < maxSASLRounds; round++ {
 		status, payload, err := readSaslMessage(conn)
 		if err != nil {
@@ -87,7 +92,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				}
 			}
 			step("handshake complete, layer=%s", describeLayers(layer))
-			return newConn(conn, layer, sessionKey), nil
+			return newConn(conn, layer, sessionKey, peerMaxBuf), nil
 		case saslStatusOK:
 			switch {
 			case len(payload) == 0:
@@ -104,7 +109,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				// answer with COMPLETE carrying its own wrapped choice. This
 				// is where plain context establishment ends and TSasl's last
 				// leg begins.
-				answer, err := negotiateSecurityLayer(*sessionKey, payload, &layer, allowed)
+				answer, err := negotiateSecurityLayer(*sessionKey, payload, &layer, &peerMaxBuf, allowed)
 				if err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL security layer: %w", err)
 				}
@@ -252,7 +257,7 @@ func replaceSPNHost(spn, host string) string {
 	return spn[:idx] + strings.ToLower(host) + spn[idx+len("_HOST"):]
 }
 
-func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte, chosenLayer *byte, allowed byte) ([]byte, error) {
+func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte, chosenLayer *byte, peerMaxBuf *uint32, allowed byte) ([]byte, error) {
 	var serverToken gssapi.WrapToken
 	if err := serverToken.Unmarshal(challenge, true); err != nil {
 		return nil, fmt.Errorf("server layer token: %w", err)
@@ -293,6 +298,14 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 			describeLayers(serverToken.Payload[0]), ErrQOPUnsupported)
 	}
 	*chosenLayer = choice[0]
+	// Bytes 1-3 are the peer's maximum receive buffer, big-endian. It binds
+	// what we may send once a layer is in force; a frame over it is refused
+	// locally rather than sent and rejected with something unhelpful.
+	if peerMaxBuf != nil && choice[0] != layerNone {
+		*peerMaxBuf = uint32(serverToken.Payload[1])<<16 |
+			uint32(serverToken.Payload[2])<<8 |
+			uint32(serverToken.Payload[3])
+	}
 	token, err := gssapi.NewInitiatorWrapToken(choice, sessionKey)
 	if err != nil {
 		return nil, err

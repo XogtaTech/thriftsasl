@@ -12,6 +12,7 @@ import (
 
 	"github.com/apache/thrift/lib/go/thrift"
 	krbclient "github.com/jcmturner/gokrb5/v8/client"
+	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/gssapi"
 	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
 	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
@@ -45,7 +46,7 @@ func TestSelectsStrongestOfferedProtection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var chosen byte
 			challenge := serverLayerToken(t, tc.offered)
-			if _, err := negotiateSecurityLayer(testKey(), challenge, &chosen, tc.allowed); err != nil {
+			if _, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, tc.allowed); err != nil {
 				t.Fatalf("negotiate: %v", err)
 			}
 			if Protection(chosen) != tc.want {
@@ -62,7 +63,7 @@ func TestSelectsStrongestOfferedProtection(t *testing.T) {
 func TestRefusesWhenNoPermittedLayerIsOffered(t *testing.T) {
 	var chosen byte
 	challenge := serverLayerToken(t, layerConf)
-	_, err := negotiateSecurityLayer(testKey(), challenge, &chosen, layerNone)
+	_, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, layerNone)
 	if err == nil {
 		t.Fatal("expected a refusal when the only offered layer is forbidden")
 	}
@@ -115,7 +116,7 @@ func TestTransportSendsOneFramePerMessage(t *testing.T) {
 		}
 	}()
 
-	transport := NewTransport(newConn(client, layerNone, nil))
+	transport := NewTransport(newConn(client, layerNone, nil, 0))
 	// Several writes, as a Thrift protocol emits field by field.
 	for _, part := range [][]byte{[]byte("mes"), []byte("sage"), []byte("-one")} {
 		if _, err := transport.Write(part); err != nil {
@@ -164,7 +165,7 @@ func TestTransportReportsRemainingBytes(t *testing.T) {
 		_, _ = server.Write(frame)
 	}()
 
-	transport := NewTransport(newConn(client, layerNone, nil))
+	transport := NewTransport(newConn(client, layerNone, nil, 0))
 	buf := make([]byte, 4)
 	if _, err := transport.Read(buf); err != nil {
 		t.Fatalf("read: %v", err)
@@ -178,7 +179,7 @@ func TestTransportReportsRemainingBytes(t *testing.T) {
 // a Thrift transport exception so generated clients handle it.
 func TestTransportRefusesWorkWhenClosed(t *testing.T) {
 	_, client := net.Pipe()
-	transport := NewTransport(newConn(client, layerNone, nil))
+	transport := NewTransport(newConn(client, layerNone, nil, 0))
 	if err := transport.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -197,7 +198,7 @@ func TestTransportRefusesWorkWhenClosed(t *testing.T) {
 func TestTransportOpenIsIdempotent(t *testing.T) {
 	_, client := net.Pipe()
 	defer client.Close()
-	transport := NewTransport(newConn(client, layerNone, nil))
+	transport := NewTransport(newConn(client, layerNone, nil, 0))
 	for i := 0; i < 3; i++ {
 		if err := transport.Open(); err != nil {
 			t.Fatalf("Open %d: %v", i, err)
@@ -217,8 +218,8 @@ func TestConfigValidation(t *testing.T) {
 		want string
 	}{
 		{"no client", Config{ServicePrincipal: "hive/_HOST@R"}, "Kerberos client is required"},
-		{"no principal", Config{Client: &krbclient.Client{}}, "service principal is required"},
-		{"bad protection", Config{Client: &krbclient.Client{}, ServicePrincipal: "a/b@C",
+		{"no principal", Config{Client: credentialledStub()}, "service principal is required"},
+		{"bad protection", Config{Client: credentialledStub(), ServicePrincipal: "a/b@C",
 			Allowed: []Protection{Protection(0x08)}}, "is not a protection level"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,4 +272,10 @@ func newAcceptorWrapToken(key krbtypes.EncryptionKey, payload []byte) ([]byte, e
 		return nil, err
 	}
 	return token.Marshal()
+}
+
+// credentialledStub is a client that gets past the credentials check without
+// contacting a KDC, for tests about the rest of the configuration.
+func credentialledStub() *krbclient.Client {
+	return &krbclient.Client{Credentials: &credentials.Credentials{}}
 }
