@@ -31,23 +31,40 @@ const (
 
 // sealWrapToken encrypts payload into an initiator-side sealed wrap token.
 func sealWrapToken(key krbtypes.EncryptionKey, seq uint64, payload []byte) ([]byte, error) {
-	header := make([]byte, gssHeaderLen)
-	header[0], header[1] = gssTokenIDWrap0, gssTokenIDWrap1
-	header[2] = gssFlagSealed // initiator: SentByAcceptor stays clear
-	header[3] = gssFillerByte
-	// EC = 0 and RRC = 0: no filler octets and no rotation.
-	binary.BigEndian.PutUint16(header[4:6], 0)
-	binary.BigEndian.PutUint16(header[6:8], 0)
-	binary.BigEndian.PutUint64(header[8:16], seq)
-
 	encType, err := crypto.GetEtype(key.KeyType)
 	if err != nil {
 		return nil, err
 	}
-	// The header is part of the plaintext, which is what binds the sequence
-	// number and flags to the ciphertext.
-	plain := make([]byte, 0, len(payload)+gssHeaderLen)
+
+	// EC counts filler octets inserted between the payload and the trailing
+	// header, and it exists because not every cipher preserves length. A
+	// block cipher in CBC mode — 3DES, for one — pads its input, so decrypting
+	// returns more bytes than were encrypted and a receiver that assumes
+	// otherwise hands back the padding as payload. Pad deliberately, to the
+	// cipher's block size, and declare it. AES-CTS reports a block size of one
+	// and needs no filler, which is why this went unnoticed against AES.
+	extraCount := 0
+	if block := encType.GetMessageBlockByteSize(); block > 1 {
+		if remainder := (len(payload) + gssHeaderLen) % block; remainder != 0 {
+			extraCount = block - remainder
+		}
+	}
+
+	header := make([]byte, gssHeaderLen)
+	header[0], header[1] = gssTokenIDWrap0, gssTokenIDWrap1
+	header[2] = gssFlagSealed // initiator: SentByAcceptor stays clear
+	header[3] = gssFillerByte
+	binary.BigEndian.PutUint16(header[4:6], uint16(extraCount))
+	// RRC is zero: the token is not rotated. A peer's rotation is still
+	// honoured on receive.
+	binary.BigEndian.PutUint16(header[6:8], 0)
+	binary.BigEndian.PutUint64(header[8:16], seq)
+
+	// Appending the header to the plaintext is what binds the sequence number
+	// and flags to the ciphertext.
+	plain := make([]byte, 0, len(payload)+extraCount+gssHeaderLen)
 	plain = append(plain, payload...)
+	plain = append(plain, make([]byte, extraCount)...)
 	plain = append(plain, header...)
 
 	_, ciphertext, err := encType.EncryptMessage(key.KeyValue, plain,
@@ -55,7 +72,31 @@ func sealWrapToken(key krbtypes.EncryptionKey, seq uint64, payload []byte) ([]by
 	if err != nil {
 		return nil, err
 	}
+
+	// RFC 4121 §4.2.6.2: the sender rotates the encrypted data right by
+	// (RRC + EC); the receiver rotates left by the same before decrypting.
+	// RRC is zero here, so this is a no-op whenever there is no filler — which
+	// is every AES etype, since CTS needs none. Only a block cipher that pads,
+	// such as 3DES, makes the two halves of the rule observable.
+	if rotation := extraCount; rotation > 0 {
+		ciphertext = rotateRightBytes(ciphertext, rotation)
+	}
 	return append(header, ciphertext...), nil
+}
+
+// rotateRightBytes applies the sender-side rotation.
+func rotateRightBytes(b []byte, n int) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	n %= len(b)
+	if n == 0 {
+		return b
+	}
+	out := make([]byte, len(b))
+	copy(out, b[len(b)-n:])
+	copy(out[n:], b[:len(b)-n])
+	return out
 }
 
 // openWrapToken reverses sealWrapToken for an acceptor-side token.

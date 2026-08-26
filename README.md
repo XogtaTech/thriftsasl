@@ -151,11 +151,27 @@ interleave bytes into the same frame. Give each goroutine its own connection.
 - Exercised against a KDC-backed Hive Metastore at all three protection
   levels, with sustained multi-call sessions, alongside a Java client as a
   control so a failure can be attributed to this code rather than the fixture.
-- **Encryption types are not exhaustively covered.** Wrap-token geometry
-  derives from the session key's HMAC length, and testing has been against
-  `aes256-cts-hmac-sha1-96`. A SHA-2 session key
-  (`aes*-cts-hmac-sha256/384`) changes that length and is untested. Reports
-  welcome, ideally with the etype your KDC issues.
+- **Encryption types are covered.** Both layers round-trip under every type
+  gokrb5 implements — `aes128/256-cts-hmac-sha1-96`, the RFC 8009 SHA-2 types
+  `aes128-cts-hmac-sha256-128` and `aes256-cts-hmac-sha384-192`,
+  `des3-cbc-sha1-kd`, and `rc4-hmac` — with the checksum width asserted against
+  each type's HMAC length. The etype is the one thing a caller cannot choose;
+  it is whatever their KDC hands out.
+
+  Testing beyond AES-SHA1 found a real conformance bug. RFC 4121 §4.2.6.2 has
+  the sender rotate the encrypted data right by `RRC + EC` and the receiver
+  rotate left by the same. Only the receive half was implemented, which
+  cancels out whenever `EC` is zero — and `EC` is always zero for AES, because
+  CTS needs no filler. 3DES pads to its block, put filler in, and the omission
+  surfaced immediately. The filler itself was also missing: without it, a
+  padding cipher returns more bytes than were encrypted and the padding is
+  handed back as payload.
+
+  One upstream caveat: gokrb5's `GetKeyByteSize()` reports 24 for
+  `aes256-cts-hmac-sha384-192`, where RFC 8009 specifies 32, and its own
+  `EncryptMessage` then rejects the key it asked for. This package never
+  consults it — a KDC issues the correct size — but anyone sizing a key from
+  that call will be caught out.
 
 ## License
 

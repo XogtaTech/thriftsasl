@@ -109,17 +109,24 @@ func (conn *Conn) wrap(payload []byte) ([]byte, error) {
 
 // unwrap reverses wrap for one incoming frame.
 func (conn *Conn) unwrap(frame []byte) ([]byte, error) {
+	return conn.unwrapAs(frame, keyusage.GSSAPI_ACCEPTOR_SEAL)
+}
+
+// unwrapAs is unwrap with the key usage supplied. The two directions of a
+// GSSAPI session use different usages, so verifying a frame this side produced
+// requires naming the other one.
+func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 	if conn.layer == layerNone {
 		return frame, nil
 	}
 	if conn.layer == layerConf {
-		return openWrapToken(conn.sessionKey, frame)
+		return openWrapTokenWithUsage(conn.sessionKey, frame, usage)
 	}
 	var token gssapi.WrapToken
 	if err := token.Unmarshal(frame, true); err != nil {
 		return nil, fmt.Errorf("thriftsasl: unwrap frame: %w", err)
 	}
-	if _, err := token.Verify(conn.sessionKey, keyusage.GSSAPI_ACCEPTOR_SEAL); err != nil {
+	if _, err := token.Verify(conn.sessionKey, usage); err != nil {
 		return nil, fmt.Errorf("thriftsasl: unverifiable frame from the peer: %w", err)
 	}
 	if err := conn.checkRecvSeq(token.SndSeqNum); err != nil {
