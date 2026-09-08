@@ -1,6 +1,7 @@
 package thriftsasl
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -168,12 +169,18 @@ func (conn *Conn) Read(p []byte) (int, error) {
 			conn.Fail(err)
 			return 0, err
 		}
-		conn.buf = make([]byte, length)
-		conn.offset = 0
-		if _, err := io.ReadFull(conn.Conn, conn.buf); err != nil {
+		// The length is the peer's claim. Allocating it up front would let a
+		// four-byte header cost a gigabyte before a single body byte arrives,
+		// so the buffer grows with what actually turns up: a lying header
+		// costs one chunk and then fails on the read.
+		var body bytes.Buffer
+		body.Grow(int(min(uint32(frameGrowHint), length)))
+		if _, err := io.CopyN(&body, conn.Conn, int64(length)); err != nil {
 			conn.buf = nil
 			return 0, err
 		}
+		conn.buf = body.Bytes()
+		conn.offset = 0
 		plain, err := conn.unwrap(conn.buf)
 		if err != nil {
 			conn.buf = nil

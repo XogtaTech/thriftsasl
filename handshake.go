@@ -25,7 +25,11 @@ const (
 	saslStatusComplete byte = 5
 	maxSASLPayload          = 1 << 24 // a negotiation payload is never large
 	maxSASLFrame            = 1 << 30 // but a response can be large
-	maxSASLRounds           = 10      // GSSAPI needs at most three; bound anyway
+	// frameGrowHint is how much of a claimed frame is reserved before the
+	// bytes arrive: enough that an ordinary response does not re-grow
+	// repeatedly, little enough that a hostile header buys nothing.
+	frameGrowHint = 1 << 20
+	maxSASLRounds = 10 // GSSAPI needs at most three; bound anyway
 )
 
 // initTokenFunc produces the client's first GSSAPI token and the session key
