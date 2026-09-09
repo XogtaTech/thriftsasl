@@ -248,3 +248,15 @@ interleave bytes into the same frame. Give each goroutine its own connection.
 ## License
 
 Apache 2.0.
+
+## Checks
+
+```bash
+ci/check.sh
+```
+
+gofmt, vet, build and `go test -race` over every module in the repository,
+plus what the repository has beyond Go. It prints, on success, the list of
+things it does not cover — the live databases, the cloud accounts, the
+fuzzers beyond their seed corpus. A gate that quietly covers less than the
+reader assumes is how a guarantee turns back into a habit.
