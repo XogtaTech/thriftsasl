@@ -2,6 +2,8 @@ module github.com/xogtatech/thriftsasl
 
 go 1.26
 
+toolchain go1.26.8
+
 require (
 	github.com/apache/thrift v0.24.0
 	github.com/jcmturner/gokrb5/v8 v8.4.4
