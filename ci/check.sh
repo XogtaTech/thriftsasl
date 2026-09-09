@@ -33,7 +33,16 @@ for m in $modules; do
 			exit 1
 		fi
 		go vet ./...
-		go build ./...
+		# Into a temporary directory when there is anything to write: `go build
+		# ./...` puts a binary beside every main package, and some of those
+		# binaries are committed, so the gate left the working tree dirty every
+		# time it ran. A module with no main package writes nothing and takes
+		# the plain form, because -o wants somewhere to put something.
+		if go list -f '{{if eq .Name "main"}}x{{end}}' ./... | grep -q x; then
+			go build -o "$(mktemp -d)/" ./...
+		else
+			go build ./...
+		fi
 		go test ./... -race -count=1 -timeout=600s
 	)
 done
