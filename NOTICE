@@ -1,0 +1,10 @@
+thriftsasl
+Copyright 2026 Xogta Technologies Limited
+
+This product includes software developed at Xogta Technologies Limited.
+
+thriftsasl is an independent implementation of Thrift's SASL transport
+framing, written from the Thrift protocol specification and RFC 4422. No
+source from Apache Thrift's Java or Python SASL transports was used or
+copied. It links the Apache Thrift Go runtime and gokrb5 as ordinary
+dependencies; see THIRD_PARTY_NOTICES.md.
