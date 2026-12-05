@@ -54,6 +54,6 @@ cat <<'GAPS'
   - A real KDC. The handshake is tested against a fake; that it interoperates
     with MIT Kerberos or Active Directory is checked by running it against a
     metastore, not by this gate.
-  - The wire against a real Hive Metastore. deploy/hive-test in snooketl
+  - The wire against a real Hive Metastore. deploy/hive-test in artio-etl
     brings one up; nothing here does.
 GAPS
