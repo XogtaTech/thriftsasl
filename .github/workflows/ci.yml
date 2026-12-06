@@ -1,0 +1,35 @@
+# Runs on GitHub (XogtaTech/thriftsasl) on every push and pull request.
+# ci/check.sh is the gate; this workflow runs it.
+#
+# Siblings: none. go.mod has no replace directive; every dependency comes
+# from the module proxy.
+
+name: ci
+
+on:
+  push:
+    branches: [main, "**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ci/check.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: ci/check.sh
+        run: sh ci/check.sh
