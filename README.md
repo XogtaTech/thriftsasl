@@ -26,8 +26,17 @@ go get github.com/xogtatech/thriftsasl
 
 ## Use
 
+`DialTransport` is in the `thrifttransport` subpackage, which adapts the
+SASL connection to apache/thrift's `TTransport`:
+
 ```go
-transport, err := thriftsasl.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
+import (
+    "github.com/apache/thrift/lib/go/thrift"
+    "github.com/xogtatech/thriftsasl"
+    "github.com/xogtatech/thriftsasl/thrifttransport"
+)
+
+transport, err := thrifttransport.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
     Client:           krbClient, // a logged-in *gokrb5 client.Client
     ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
 })
@@ -61,7 +70,7 @@ token, err := thriftsasl.ParseDelegationToken(os.Getenv("HIVE_DELEGATION_TOKEN")
 if err != nil {
     return err
 }
-transport, err := thriftsasl.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
+transport, err := thrifttransport.DialTransport(ctx, "metastore:9083", thriftsasl.Config{
     Token:            token,
     ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
 })

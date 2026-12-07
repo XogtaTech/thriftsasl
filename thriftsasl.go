@@ -6,9 +6,10 @@
 // and no libkrb5 at build time.
 //
 // It implements the transport, not Thrift itself. Bring your own generated
-// code and apache/thrift's protocol:
+// code and apache/thrift's protocol. The thrifttransport subpackage adapts a
+// connection to thrift.TTransport:
 //
-//	transport, err := thriftsasl.DialTransport(ctx, "hms:9083", thriftsasl.Config{
+//	transport, err := thrifttransport.DialTransport(ctx, "hms:9083", thriftsasl.Config{
 //	    Client:           krbClient, // a logged-in gokrb5 client
 //	    ServicePrincipal: "hive/_HOST@EXAMPLE.COM",
 //	})
