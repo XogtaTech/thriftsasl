@@ -14,6 +14,8 @@ acknowledge within 3 business days and to publish a fix within 90 days,
 sooner for something being exploited. Reporters are credited unless they
 ask not to be.
 
+There is no bug bounty.
+
 ## What counts here
 
 This package sits on the authentication path. It negotiates SASL, performs a
