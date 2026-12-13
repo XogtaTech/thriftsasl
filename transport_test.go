@@ -40,7 +40,7 @@ func TestSelectsStrongestOfferedProtection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var chosen byte
 			challenge := serverLayerToken(t, tc.offered)
-			if _, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, tc.allowed); err != nil {
+			if _, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, tc.allowed, 0, nil); err != nil {
 				t.Fatalf("negotiate: %v", err)
 			}
 			if Protection(chosen) != tc.want {
@@ -57,7 +57,7 @@ func TestSelectsStrongestOfferedProtection(t *testing.T) {
 func TestRefusesWhenNoPermittedLayerIsOffered(t *testing.T) {
 	var chosen byte
 	challenge := serverLayerToken(t, layerConf)
-	_, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, layerNone)
+	_, err := negotiateSecurityLayer(testKey(), challenge, &chosen, nil, layerNone, 0, nil)
 	if err == nil {
 		t.Fatal("expected a refusal when the only offered layer is forbidden")
 	}

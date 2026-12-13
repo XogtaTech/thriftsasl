@@ -32,8 +32,13 @@ type Conn struct {
 	layer      byte
 	sessionKey krbtypes.EncryptionKey
 	digest     *digestKeys
-	sendSeq    uint64
-	recvSeq    uint64
+	// sendSeq and recvSeq are the GSSAPI sequence numbers of the last token
+	// sent and the last token accepted. The handshake seeds them from the
+	// negotiation tokens, so the first data frame in each direction carries
+	// the next number on from there, not 1: a Java server starts its count
+	// at the random value in its AP_REP.
+	sendSeq uint64
+	recvSeq uint64
 
 	// peerMaxBuf is the largest frame the peer said it would accept, from the
 	// security-layer negotiation. Zero means it did not say.
@@ -116,7 +121,16 @@ func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 		return conn.digestUnwrap(frame)
 	}
 	if conn.layer == layerConf {
-		return openWrapTokenWithUsage(conn.sessionKey, frame, usage)
+		payload, err := openWrapTokenWithUsage(conn.sessionKey, frame, usage)
+		if err != nil {
+			return nil, err
+		}
+		// The sealed token's sequence sits in its header, which the opener
+		// does not return; read it there so auth-conf is checked like auth-int.
+		if err := conn.checkRecvSeq(binary.BigEndian.Uint64(frame[8:16])); err != nil {
+			return nil, err
+		}
+		return payload, nil
 	}
 	var token gssapi.WrapToken
 	if err := token.Unmarshal(frame, true); err != nil {
@@ -134,19 +148,18 @@ func (conn *Conn) unwrapAs(frame []byte, usage uint32) ([]byte, error) {
 // checkRecvSeq enforces that the peer's frames arrive in order. The checksum
 // proves a frame came from the peer, not that it belongs here: without this a
 // replayed or reordered frame still verifies.
+//
+// The count continues from the server's security-layer token, whose number
+// the handshake recorded. Its starting value is the acceptor's choice (Java
+// takes a random one from the AP_REP), so it is learned, never assumed.
 func (conn *Conn) checkRecvSeq(got uint64) error {
-	conn.recvSeq++
-	if got != conn.recvSeq {
-		// Implementations differ on the first value; only the sequence
-		// matters. Re-base once, on the first frame only.
-		if conn.recvSeq == 1 && got == 0 {
-			conn.recvSeq = 0
-			return nil
-		}
+	want := conn.recvSeq + 1
+	if got != want {
 		return fmt.Errorf(
 			"thriftsasl: frame carries sequence %d, expected %d — the stream has "+
-				"been reordered, replayed or truncated", got, conn.recvSeq)
+				"been reordered, replayed or truncated", got, want)
 	}
+	conn.recvSeq = got
 	return nil
 }
 

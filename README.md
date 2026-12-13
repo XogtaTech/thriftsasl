@@ -162,6 +162,13 @@ framing yourself.
 message is wrapped individually and carries a sequence number. A single-call
 test stays green through most of the bugs this code exists to avoid.
 
+**Each direction counts from its own starting number.** RFC 4121 starts the
+client's count at the number in its authenticator and the server's at the number
+it chose; a Java server picks a random one and puts it in its AP_REP. The
+server's first wrapped token, its security-layer proposal, carries that number,
+so the count of its frames continues from there. Counting them from 1 refuses
+every reply from a Java metastore under `auth-int` and `auth-conf`.
+
 **Sealed wrap tokens are implemented here.** gokrb5 builds only the unsealed
 RFC 4121 layout — `header || plaintext || checksum` — and never sets the Sealed
 flag, so `auth-conf` needs [RFC 4121 §4.2.4][rfc4121] tokens built directly:

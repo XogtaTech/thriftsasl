@@ -51,18 +51,6 @@ func TestOutOfOrderFrameIsRejected(t *testing.T) {
 	}
 }
 
-// Implementations differ on whether the first frame is 0 or 1; only ordering
-// carries meaning. Re-base once.
-func TestPeerMayStartItsSequenceAtZero(t *testing.T) {
-	key := testKey()
-	conn := newConn(nil, layerIntegrity, &key, 0)
-	for i, seq := range []uint64{0, 1, 2} {
-		if _, err := conn.unwrap(signedFrame(t, key, seq, []byte("x"))); err != nil {
-			t.Fatalf("frame %d (seq %d): %v", i, seq, err)
-		}
-	}
-}
-
 // signedFrame builds an acceptor-side integrity frame with a chosen sequence.
 func signedFrame(t *testing.T, key krbtypes.EncryptionKey, seq uint64, payload []byte) []byte {
 	t.Helper()

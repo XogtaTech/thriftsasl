@@ -66,6 +66,11 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 		return nil, fmt.Errorf("thriftsasl: SASL ticket: %w", err)
 	}
 	sessionKey := &key
+	// RFC 4121 §4.2.6: each direction numbers its tokens from its own initial
+	// value. Ours is the one our authenticator carried; the server's is
+	// learned from the first token it wraps, its security-layer proposal.
+	ownSeq := initiatorSeqNumber(token, key)
+	var peerSeq uint64
 	if err := writeSaslMessage(conn, saslStatusOK, token); err != nil {
 		// A server that refuses the mechanism answers START with BAD and
 		// closes without reading the token, so this write can meet the reset
@@ -100,7 +105,9 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				}
 			}
 			step("handshake complete, layer=%s", describeLayers(layer))
-			return newConn(conn, layer, sessionKey, peerMaxBuf), nil
+			framed := newConn(conn, layer, sessionKey, peerMaxBuf)
+			framed.sendSeq, framed.recvSeq = ownSeq, peerSeq
+			return framed, nil
 		case saslStatusOK:
 			switch {
 			case len(payload) == 0:
@@ -115,7 +122,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				// Security-layer negotiation: the server wraps its proposed
 				// buffer/QOP bits, and the client answers with COMPLETE
 				// carrying its own wrapped choice.
-				answer, err := negotiateSecurityLayer(*sessionKey, payload, &layer, &peerMaxBuf, allowed)
+				answer, err := negotiateSecurityLayer(*sessionKey, payload, &layer, &peerMaxBuf, allowed, ownSeq, &peerSeq)
 				if err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL security layer: %w", err)
 				}
@@ -250,7 +257,30 @@ func replaceSPNHost(spn, host string) string {
 	return spn[:idx] + strings.ToLower(host) + spn[idx+len("_HOST"):]
 }
 
-func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte, chosenLayer *byte, peerMaxBuf *uint32, allowed byte) ([]byte, error) {
+// initiatorSeqNumber reads the initial sequence number our AP_REQ's
+// authenticator announced, which RFC 4121 makes the number on our first wrap
+// token. gokrb5 picks it at random and does not hand it back, so it is read
+// out of the token we built. A token that is not a Kerberos AP_REQ (tests
+// drive the handshake with stand-ins) leaves zero, the RFC's default when the
+// authenticator carries none.
+func initiatorSeqNumber(token []byte, sessionKey krbtypes.EncryptionKey) uint64 {
+	var krb5 spnego.KRB5Token
+	if err := krb5.Unmarshal(token); err != nil || !krb5.IsAPReq() {
+		return 0
+	}
+	if len(krb5.APReq.Ticket.SName.NameString) == 0 {
+		return 0
+	}
+	if err := krb5.APReq.DecryptAuthenticator(sessionKey); err != nil {
+		return 0
+	}
+	return uint64(krb5.APReq.Authenticator.SeqNumber)
+}
+
+// negotiateSecurityLayer answers the server's wrapped QOP proposal. ownSeq
+// numbers the answer, our first wrap token; peerSeq, when not nil, receives
+// the number on the server's proposal, its first.
+func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte, chosenLayer *byte, peerMaxBuf *uint32, allowed byte, ownSeq uint64, peerSeq *uint64) ([]byte, error) {
 	var serverToken gssapi.WrapToken
 	if err := serverToken.Unmarshal(challenge, true); err != nil {
 		return nil, fmt.Errorf("server layer token: %w", err)
@@ -301,8 +331,12 @@ func negotiateSecurityLayer(sessionKey krbtypes.EncryptionKey, challenge []byte,
 		return nil, err
 	}
 	// gokrb5 stamps sequence zero, but the checksum covers that field and
-	// peers track per-direction counters. Mirror the server's counter.
-	token.SndSeqNum = serverToken.SndSeqNum + 1
+	// each direction keeps its own counter, starting where that side's AP
+	// message said. Ours is ownSeq; the server's is on its proposal.
+	if peerSeq != nil {
+		*peerSeq = serverToken.SndSeqNum
+	}
+	token.SndSeqNum = ownSeq
 	token.CheckSum = nil
 	if err := token.SetCheckSum(sessionKey, keyusage.GSSAPI_INITIATOR_SEAL); err != nil {
 		return nil, err
