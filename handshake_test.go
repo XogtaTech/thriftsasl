@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,13 @@ func (a *saslAcceptor) handle(conn net.Conn) {
 		a.gotInitToken = challenge
 	}
 	_ = writeSaslMessage(conn, saslStatusComplete, a.serverProof)
+	// Read whatever the client still sends (its empty OK after an acceptor
+	// token) until it hangs up. Closing with that unread makes the close a
+	// reset, and on Windows a reset discards the COMPLETE the client has not
+	// read yet: the handshake fails there with "forcibly closed" although the
+	// server answered. A real server keeps the connection open after COMPLETE.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.Copy(io.Discard, conn)
 }
 
 func mockInitToken(token []byte) func() ([]byte, krbtypes.EncryptionKey, error) {
@@ -114,6 +122,14 @@ func TestSASLHandshakeExchangesTokens(t *testing.T) {
 }
 
 func TestSASLRejectionSurfacesServerMessage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The acceptor answers BAD and closes with the client's token unread,
+		// so the close is a reset. Windows discards received data that has not
+		// been read when a reset arrives, so the client can see "connection
+		// aborted" instead of the server's reason. Real servers that refuse
+		// the mechanism do the same; see the README.
+		t.Skip("on Windows a reset discards the server's unread rejection")
+	}
 	acceptor := startAcceptor(t, &saslAcceptor{rejectWith: "GSSAPI initiation failed"})
 
 	conn, err := net.DialTimeout("tcp", acceptor.addr(), time.Second)

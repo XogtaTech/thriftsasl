@@ -226,6 +226,13 @@ interleave bytes into the same frame. Give each goroutine its own connection.
   endpoint requiring privacy should be reached with Kerberos, where `auth-conf`
   is AES.
 - **Client side only.** There is no SASL server transport here.
+- **Windows: a refusal can lose its reason.** A server that refuses the
+  mechanism answers `BAD` and closes with the client's first token unread, so
+  its close is a reset. Linux and macOS still deliver the `BAD` already
+  received; Windows discards it when the reset arrives, so the error can read
+  "connection aborted" rather than the server's message. The connection fails
+  either way. The unit tests pass natively on Windows; the live-server runs
+  above were on Linux.
 - Exercised against a KDC-backed Hive Metastore at all three protection
   levels, with sustained multi-call sessions, alongside a Java client as a
   control so a failure can be attributed to this code rather than the fixture.
