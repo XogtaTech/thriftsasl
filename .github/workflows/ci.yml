@@ -6,10 +6,14 @@
 
 name: ci
 
+# A change to Markdown alone runs nothing: no check here reads it. A branch is
+# checked by its pull request, so a push runs CI only on main.
 on:
   push:
-    branches: [main, "**"]
+    branches: [main]
+    paths: ["**", "!**.md"]
   pull_request:
+    paths: ["**", "!**.md"]
 
 permissions:
   contents: read
