@@ -11,7 +11,7 @@
 # how a guarantee turns back into a habit.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
 # Every module in the repository, found rather than listed, so a module added

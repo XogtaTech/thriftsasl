@@ -307,9 +307,7 @@ func (conn *Conn) digestWrap(payload []byte) ([]byte, error) {
 	out = append(out, payload...)
 	out = append(out, mac...)
 	out = append(out, 0x00, 0x01) // message type, always 1
-	out = append(out,
-		byte(keys.sendSeq>>24), byte(keys.sendSeq>>16), // #nosec G115 -- byte packing of the sequence number
-		byte(keys.sendSeq>>8), byte(keys.sendSeq)) // #nosec G115 -- byte packing of the sequence number
+	out = binary.BigEndian.AppendUint32(out, keys.sendSeq)
 	keys.sendSeq++
 	return out, nil
 }

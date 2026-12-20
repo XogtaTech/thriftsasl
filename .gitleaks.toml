@@ -1,0 +1,19 @@
+# gitleaks: the default rules, plus a narrow allowlist for a published test
+# vector. It names the exact file and the exact value shape, applies only to
+# the rule that raised it, and needs both its path AND its pattern to match
+# (condition = "AND"), so anything else in that file, and everything elsewhere,
+# is still reported. This replaces the line-number fingerprints of
+# .gitleaksignore, which broke whenever a file grew.
+
+[extend]
+useDefault = true
+
+# DIGEST-MD5 tests: the rspauth value of RFC 2831 section 4's published
+# example exchange, used as a test vector.
+[[allowlists]]
+description = "RFC 2831 section 4 example rspauth"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^digest_test\.go$''']
+regexTarget = "match"
+regexes = ['''^rspauth=ea40f60335c427b5527b84dbabcdfffd"$''']

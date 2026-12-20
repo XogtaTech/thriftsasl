@@ -91,12 +91,8 @@ func rotateRightBytes(b []byte, n int) []byte {
 	return out
 }
 
-// openWrapToken reverses sealWrapToken for an acceptor-side token.
-func openWrapToken(key krbtypes.EncryptionKey, token []byte) ([]byte, error) {
-	return openWrapTokenWithUsage(key, token, keyusage.GSSAPI_ACCEPTOR_SEAL)
-}
-
-// openWrapTokenWithUsage is openWrapToken with the key usage supplied.
+// openWrapTokenWithUsage reverses sealWrapToken for a token sealed with the
+// given key usage (the acceptor's, on a client).
 func openWrapTokenWithUsage(key krbtypes.EncryptionKey, token []byte, usage uint32) ([]byte, error) {
 	if len(token) < gssHeaderLen {
 		return nil, fmt.Errorf("thriftsasl: wrap token is %d bytes, want at least %d",
