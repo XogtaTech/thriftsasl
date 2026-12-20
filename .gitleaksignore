@@ -1,0 +1,6 @@
+# gitleaks false positives, one fingerprint per line, each with its reason.
+# No secret values are recorded here.
+
+# Test only: the published RFC 2831 section 4 example rspauth value, used as a test vector.
+digest_test.go:generic-api-key:45
+cc3dbe6cd8ae2f5580947831a48de60cfba7c6de:digest_test.go:generic-api-key:51

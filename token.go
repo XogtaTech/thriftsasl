@@ -120,7 +120,7 @@ func (r *writableReader) vint(field string) (int64, error) {
 	if r.remaining() < 1 {
 		return 0, fmt.Errorf("thriftsasl: delegation token truncated before %s", field)
 	}
-	first := int8(r.buf[r.at])
+	first := int8(r.buf[r.at]) // #nosec G115 -- WritableUtils' first byte is signed by definition; the bits are reinterpreted on purpose
 	r.at++
 	if first >= -112 {
 		return int64(first), nil
