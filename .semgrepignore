@@ -1,0 +1,2 @@
+# Intentionally empty: without this file Semgrep applies its default ignore
+# list, which skips test directories. Every file, tests included, is scanned.
