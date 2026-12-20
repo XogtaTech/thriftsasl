@@ -194,7 +194,7 @@ func verifyAcceptorToken(payload []byte, sessionKey krbtypes.EncryptionKey) erro
 func writeSaslMessage(conn net.Conn, status byte, payload []byte) error {
 	header := make([]byte, 5)
 	header[0] = status
-	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))
+	binary.BigEndian.PutUint32(header[1:], uint32(len(payload))) // #nosec G115 -- a SASL handshake token, far below 4 GiB
 	if _, err := conn.Write(header); err != nil {
 		return err
 	}
@@ -274,7 +274,7 @@ func initiatorSeqNumber(token []byte, sessionKey krbtypes.EncryptionKey) uint64 
 	if err := krb5.APReq.DecryptAuthenticator(sessionKey); err != nil {
 		return 0
 	}
-	return uint64(krb5.APReq.Authenticator.SeqNumber)
+	return uint64(krb5.APReq.Authenticator.SeqNumber) // #nosec G115 -- a Kerberos sequence number is a non-negative 32-bit value
 }
 
 // negotiateSecurityLayer answers the server's wrapped QOP proposal. ownSeq

@@ -244,14 +244,14 @@ func (conn *Conn) Flush() error {
 		return fmt.Errorf("thriftsasl: message wraps to %d bytes, over the %d-byte cap",
 			len(body), maxSASLFrame)
 	}
-	if conn.peerMaxBuf > 0 && uint32(len(body)) > conn.peerMaxBuf {
+	if conn.peerMaxBuf > 0 && uint32(len(body)) > conn.peerMaxBuf { // #nosec G115 -- len(body) is at most maxSASLFrame, checked above
 		return fmt.Errorf(
 			"thriftsasl: message wraps to %d bytes but the peer accepts at most %d "+
 				"(its SASL maximum buffer) — send it in smaller calls",
 			len(body), conn.peerMaxBuf)
 	}
 	frame := make([]byte, 4+len(body))
-	binary.BigEndian.PutUint32(frame[:4], uint32(len(body)))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(body))) // #nosec G115 -- len(body) is at most maxSASLFrame, checked above
 	copy(frame[4:], body)
 	if _, err := conn.Conn.Write(frame); err != nil {
 		return err
@@ -276,7 +276,7 @@ func (conn *Conn) Remaining() uint64 {
 	if conn.offset >= len(conn.buf) {
 		return 0
 	}
-	return uint64(len(conn.buf) - conn.offset)
+	return uint64(len(conn.buf) - conn.offset) // #nosec G115 -- offset never exceeds len(buf), so the difference is non-negative
 }
 
 // digestKeys carries the per-direction signing keys of a DIGEST-MD5 session.
@@ -308,8 +308,8 @@ func (conn *Conn) digestWrap(payload []byte) ([]byte, error) {
 	out = append(out, mac...)
 	out = append(out, 0x00, 0x01) // message type, always 1
 	out = append(out,
-		byte(keys.sendSeq>>24), byte(keys.sendSeq>>16),
-		byte(keys.sendSeq>>8), byte(keys.sendSeq))
+		byte(keys.sendSeq>>24), byte(keys.sendSeq>>16), // #nosec G115 -- byte packing of the sequence number
+		byte(keys.sendSeq>>8), byte(keys.sendSeq)) // #nosec G115 -- byte packing of the sequence number
 	keys.sendSeq++
 	return out, nil
 }
