@@ -196,7 +196,7 @@ func TestDigestRefusesCompleteBeforeTheExchangeFinished(t *testing.T) {
 		{"COMPLETE with a wrong rspauth", layerIntegrity,
 			[]scriptedStep{
 				{status: saslStatusOK, payload: challenge, after: 2},
-				{status: saslStatusComplete, payload: []byte("rspauth=0123456789abcdef0123456789abcdef"), after: 3},
+				{status: saslStatusComplete, payload: []byte("rspauth=" + strings.Repeat("0", 32)), after: 3},
 			}},
 		{"an empty challenge", allAllowed,
 			[]scriptedStep{
