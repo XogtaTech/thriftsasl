@@ -18,7 +18,7 @@ It implements the **transport**, not Thrift. Bring your own generated code and
 [gosasl]: https://github.com/beltran/gosasl
 [gokrb5]: https://github.com/jcmturner/gokrb5
 
-**Status:** v1.0.1 (`go get github.com/xogtatech/thriftsasl@v1.0.1`). Client side only,
+**Status:** v1.0.2 (`go get github.com/xogtatech/thriftsasl@v1.0.2`). Client side only,
 GSSAPI and DIGEST-MD5, all three protection levels. Go 1.26 or newer.
 Exercised against a kerberized Hive Metastore fixture alongside a Java client
 (see [Status and limits](#status-and-limits)); used by Artio DR's `artio-drd`.
