@@ -287,6 +287,10 @@ Report vulnerabilities to security@xogtatech.com; see [SECURITY.md](SECURITY.md)
 ci/check.sh
 ```
 
+`ci/check.sh` needs network access to the Go module proxy (the modules
+`go.mod` pins); for an air-gapped run, fill the module cache first and run
+it with `GOPROXY=off`.
+
 gofmt, vet, build and `go test -race` over every module in the repository,
 plus what the repository has beyond Go. It prints, on success, the list of
 things it does not cover — the live databases, the cloud accounts, the
