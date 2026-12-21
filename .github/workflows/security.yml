@@ -1,0 +1,27 @@
+# The platform security gate: XogtaTech/artio's reusable security-scan.yml
+# (Semgrep, gosec, govulncheck, Bandit, pip-audit, Trivy, OSV-Scanner,
+# Checkov, hadolint, ShellCheck, actionlint, gitleaks), pinned by commit.
+# Any unsuppressed finding at medium or above fails; the weekly run also
+# scans the full git history for secrets. To move to a newer scan, change
+# the commit below to a later one on XogtaTech/artio main.
+
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security-scan:
+    uses: XogtaTech/artio/.github/workflows/security-scan.yml@ea17a213d1c765fe34a30c20f5fe6d1b85b86baa # main, 2026-12-21
