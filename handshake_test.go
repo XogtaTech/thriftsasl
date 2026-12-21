@@ -82,6 +82,21 @@ func (a *saslAcceptor) handle(conn net.Conn) {
 			return
 		}
 		a.gotInitToken = challenge
+		if _, _, err := readSaslMessage(conn); err != nil { // the client's empty OK
+			return
+		}
+	}
+	// The security-layer proposal, then the client's wrapped choice: only
+	// after that may the server say COMPLETE.
+	proposal, err := newAcceptorWrapToken(testKey(), []byte{layerNone, 0x00, 0xFF, 0xFF})
+	if err != nil {
+		return
+	}
+	if err := writeSaslMessage(conn, saslStatusOK, proposal); err != nil {
+		return
+	}
+	if status, _, err := readSaslMessage(conn); err != nil || status != saslStatusComplete {
+		return
 	}
 	_ = writeSaslMessage(conn, saslStatusComplete, a.serverProof)
 	// Read whatever the client still sends (its empty OK after an acceptor
@@ -94,7 +109,7 @@ func (a *saslAcceptor) handle(conn net.Conn) {
 }
 
 func mockInitToken(token []byte) func() ([]byte, krbtypes.EncryptionKey, error) {
-	return func() ([]byte, krbtypes.EncryptionKey, error) { return token, krbtypes.EncryptionKey{}, nil }
+	return func() ([]byte, krbtypes.EncryptionKey, error) { return token, testKey(), nil }
 }
 
 func TestSASLHandshakeExchangesTokens(t *testing.T) {

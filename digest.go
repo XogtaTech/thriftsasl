@@ -257,6 +257,30 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 		return nil, fmt.Errorf("thriftsasl: SASL initial response: %w", err)
 	}
 
+	// The exchange is a state machine, RFC 2831 §2.1: the server challenges,
+	// the client responds, the server proves it holds the token's password
+	// with rspauth — in an OK the client acknowledges with COMPLETE, or folded
+	// into its own COMPLETE. COMPLETE at any earlier point skips the
+	// credential exchange and is refused: accepting it would hand an impostor
+	// an authentication-only connection whatever the caller allowed.
+	const (
+		awaitingChallenge = iota
+		awaitingRspauth   // response sent; the server has not proved itself
+		acknowledged      // rspauth verified and acknowledged; COMPLETE next
+	)
+	phase := awaitingChallenge
+	finish := func() (*Conn, error) {
+		layer, err := state.layer()
+		if err != nil {
+			return nil, err
+		}
+		if layer&allowed == 0 {
+			return nil, fmt.Errorf("thriftsasl: negotiated DIGEST-MD5 %s is not "+
+				"a level this client permits: %w", describeLayers(layer), ErrQOPUnsupported)
+		}
+		return newDigestConn(conn, layer, state), nil
+	}
+
 	for round := 0; round < maxSASLRounds; round++ {
 		status, payload, err := readSaslMessage(conn)
 		if err != nil {
@@ -268,21 +292,28 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 				strings.TrimSpace(string(payload)))
 
 		case saslStatusComplete:
-			// Some servers fold rspauth into COMPLETE instead of a separate OK.
-			if len(payload) > 0 && state.a1 != "" {
+			switch phase {
+			case awaitingChallenge:
+				return nil, fmt.Errorf("thriftsasl: the peer sent COMPLETE before "+
+					"the DIGEST-MD5 challenge, so no credential was exchanged: %w",
+					ErrNegotiationIncomplete)
+			case awaitingRspauth:
+				// Servers fold rspauth into COMPLETE; it is required, or the
+				// peer never proved it is the service the token is for.
+				if len(payload) == 0 {
+					return nil, fmt.Errorf("thriftsasl: the peer sent COMPLETE "+
+						"without rspauth, so it never proved it holds the token's "+
+						"password: %w", ErrNegotiationIncomplete)
+				}
 				if err := state.verify(payload); err != nil {
 					return nil, err
 				}
 			}
-			layer, err := state.layer()
-			if err != nil {
-				return nil, err
-			}
-			return newDigestConn(conn, layer, state), nil
+			return finish()
 
 		case saslStatusOK:
-			if state.a1 == "" {
-				// The challenge.
+			switch phase {
+			case awaitingChallenge:
 				response, err := state.respond(payload, allowed)
 				if err != nil {
 					return nil, err
@@ -290,23 +321,29 @@ func saslDigestMD5Handshake(conn net.Conn, token *DelegationToken,
 				if err := writeSaslMessage(conn, saslStatusOK, response); err != nil {
 					return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 response: %w", err)
 				}
-				continue
-			}
-			// rspauth. Acknowledge with COMPLETE, not OK: TSaslTransport sends
-			// `sasl.isComplete() ? COMPLETE : OK`, and OK here leaves the
-			// server waiting until the client's timeout.
-			if err := state.verify(payload); err != nil {
-				return nil, err
-			}
-			if err := writeSaslMessage(conn, saslStatusComplete, nil); err != nil {
-				return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 acknowledgement: %w", err)
+				phase = awaitingRspauth
+			case awaitingRspauth:
+				// rspauth. Acknowledge with COMPLETE, not OK: TSaslTransport
+				// sends `sasl.isComplete() ? COMPLETE : OK`, and OK here
+				// leaves the server waiting until the client's timeout.
+				if err := state.verify(payload); err != nil {
+					return nil, err
+				}
+				if err := writeSaslMessage(conn, saslStatusComplete, nil); err != nil {
+					return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 acknowledgement: %w", err)
+				}
+				phase = acknowledged
+			default:
+				return nil, fmt.Errorf("thriftsasl: the peer sent another DIGEST-MD5 "+
+					"message after the exchange was acknowledged; only COMPLETE may "+
+					"follow: %w", ErrNegotiationIncomplete)
 			}
 
 		default:
 			return nil, fmt.Errorf("thriftsasl: unexpected SASL status %d", status)
 		}
 	}
-	return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 negotiation did not complete")
+	return nil, fmt.Errorf("thriftsasl: DIGEST-MD5 negotiation did not complete: %w", ErrNegotiationIncomplete)
 }
 
 // errDigestConf declines DIGEST-MD5 confidentiality: RFC 2831 privacy is RC4

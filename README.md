@@ -183,6 +183,17 @@ receive, because MIT and Java do not both choose `RRC = 0`.
 Not everything here is about getting a call through. These are the failures
 that show up later, in production, on someone else's cluster:
 
+- **The server cannot end the negotiation early.** Each mechanism is a state
+  machine: `COMPLETE` is accepted only once the exchange has finished — for
+  GSSAPI, after the server's security-layer proposal (wrapped under the
+  session key, which is also its proof of holding the service key) has been
+  verified and answered; for DIGEST-MD5, after the challenge, the response and
+  a verified `rspauth`. A `COMPLETE` sent any earlier, a second proposal, or a
+  message after the layer was agreed fails the handshake with
+  `ErrNegotiationIncomplete`, and the agreed layer must be one `Allowed`
+  permits. Without this, a fake server answering the client's first token with
+  a bare `COMPLETE` got an unauthenticated, unprotected connection whatever
+  the caller required.
 - **Replayed and reordered frames are rejected.** A verified checksum proves a
   frame came from the peer; it does not prove the frame belongs *here*.
   Without a sequence check, anyone able to reorder or replay TCP segments can
