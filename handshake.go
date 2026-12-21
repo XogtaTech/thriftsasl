@@ -84,7 +84,19 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 	}
 	step("sent OK initToken len=%d", len(token))
 
-	layer := layerNone
+	// The negotiation is a state machine, RFC 4752 §3.1. The server may
+	// answer the token with an acceptor proof or an empty challenge; then it
+	// must propose a security layer, once, wrapped under the session key —
+	// which is also what proves it holds the service key — and only after the
+	// client has answered that proposal may it say COMPLETE. A COMPLETE at any
+	// other point skips the exchange, and accepting it would let a server that
+	// never authenticated choose "no security layer" for us.
+	const (
+		awaitingProposal = iota // token sent; acceptor proof or proposal next
+		layerAnswered           // proposal verified and answered; COMPLETE next
+	)
+	state := awaitingProposal
+	layer := byte(0)
 	var peerMaxBuf uint32
 	for round := 0; round < maxSASLRounds; round++ {
 		status, payload, err := readSaslMessage(conn)
@@ -97,9 +109,19 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 			return nil, fmt.Errorf("thriftsasl: SASL rejected by the server: %s",
 				strings.TrimSpace(string(payload)))
 		case saslStatusComplete:
-			// Some servers prove identity with a final wrapped token, others
-			// send an empty COMPLETE. Verify when possible, tolerate the rest.
-			if len(payload) > 0 && sessionKey != nil {
+			if state != layerAnswered {
+				return nil, fmt.Errorf("thriftsasl: the server sent COMPLETE before "+
+					"proposing a security layer, so it never proved it holds the "+
+					"service key and no protection level was agreed: %w",
+					ErrNegotiationIncomplete)
+			}
+			// Belt and braces: the choice came from offered & allowed.
+			if layer&allowed == 0 || layer&(layer-1) != 0 {
+				return nil, fmt.Errorf("thriftsasl: negotiated layer 0x%02x is not "+
+					"one this client permits: %w", layer, ErrQOPUnsupported)
+			}
+			// Some servers add a final wrapped token; verify it when present.
+			if len(payload) > 0 {
 				if err := verifyAcceptorToken(payload, *sessionKey); err != nil {
 					return nil, err
 				}
@@ -109,6 +131,11 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 			framed.sendSeq, framed.recvSeq = ownSeq, peerSeq
 			return framed, nil
 		case saslStatusOK:
+			if state != awaitingProposal {
+				return nil, fmt.Errorf("thriftsasl: the server sent another SASL "+
+					"message after the security layer was agreed; only COMPLETE "+
+					"may follow: %w", ErrNegotiationIncomplete)
+			}
 			switch {
 			case len(payload) == 0:
 				// A challenge-first server asking for our token; already sent,
@@ -129,6 +156,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 				if err := writeSaslMessage(conn, saslStatusComplete, answer); err != nil {
 					return nil, fmt.Errorf("thriftsasl: SASL layer answer: %w", err)
 				}
+				state = layerAnswered
 				step("sent COMPLETE wrapped layer choice len=%d", len(answer))
 
 			default:
@@ -145,7 +173,7 @@ func saslGSSAPIHandshake(conn net.Conn, mechanism string, initToken func() ([]by
 			return nil, fmt.Errorf("thriftsasl: unexpected SASL status %d", status)
 		}
 	}
-	return nil, errors.New("thriftsasl: SASL negotiation did not complete")
+	return nil, fmt.Errorf("thriftsasl: SASL negotiation did not complete: %w", ErrNegotiationIncomplete)
 }
 
 // SASL security layers, RFC 4752 §3.1, which hadoop.rpc.protection maps onto.
@@ -158,6 +186,12 @@ const (
 // ErrQOPUnsupported reports that the server requires a protection level this
 // client cannot speak. Distinct from a credential failure.
 var ErrQOPUnsupported = errors.New("unsupported SASL protection level")
+
+// ErrNegotiationIncomplete reports a server that tried to end the SASL
+// exchange before the mechanism's own steps had finished — a COMPLETE before
+// the credential exchange or the security-layer agreement, or a message out of
+// order. The handshake fails closed: no connection is returned.
+var ErrNegotiationIncomplete = errors.New("SASL negotiation ended out of order")
 
 // describeLayers names an offered bitmask in hadoop.rpc.protection terms.
 func describeLayers(mask byte) string {

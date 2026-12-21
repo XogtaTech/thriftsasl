@@ -50,6 +50,16 @@ func TestClientAnswersAcceptorProofWithEmptyOK(t *testing.T) {
 			return
 		}
 		answers <- observed{status: status, length: len(payload)}
+		proposal, err := newAcceptorWrapToken(testKey(), []byte{layerNone, 0x00, 0xFF, 0xFF})
+		if err != nil {
+			return
+		}
+		if err := writeSaslMessage(conn, saslStatusOK, proposal); err != nil {
+			return
+		}
+		if _, _, err := readSaslMessage(conn); err != nil { // the wrapped choice
+			return
+		}
 		_ = writeSaslMessage(conn, saslStatusComplete, nil)
 	}()
 

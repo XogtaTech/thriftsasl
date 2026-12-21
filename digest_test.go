@@ -207,7 +207,7 @@ func TestDigestHandshakeIsServerFirst(t *testing.T) {
 			sawEmptyInitial = len(payload) == 0
 			return saslStatusOK, []byte(`realm="hadoop",nonce="abc",qop="auth"`), true
 		case 2:
-			return saslStatusComplete, nil, true
+			return saslStatusComplete, rspauthFor(payload, "hive/host", "hadoop", "abc"), true
 		}
 		return saslStatusBad, []byte("unexpected"), true
 	})
@@ -336,6 +336,13 @@ func digestFake(t *testing.T, reply func(round int, payload []byte) (byte, []byt
 	return client
 }
 
+// rspauthFor is the server's proof for a client response to the fixed
+// test token (identifier "id", password "pw").
+func rspauthFor(response []byte, uri, realm, nonce string) []byte {
+	token := &DelegationToken{Identifier: []byte("id"), Password: []byte("pw")}
+	return digestRspauth(token, uri, realm, nonce)([][]byte{response})
+}
+
 // hadoopTokenBytes builds the Writable layout Token.write produces.
 func hadoopTokenBytes(t *testing.T, identifier, password []byte, kind, service string) []byte {
 	var out []byte
@@ -458,7 +465,7 @@ func TestDigestURIDefaultsToHadoops(t *testing.T) {
 			return saslStatusOK, []byte(`realm="hadoop",nonce="abc",qop="auth"`), true
 		case 2:
 			sent = append([]byte(nil), payload...)
-			return saslStatusComplete, nil, true
+			return saslStatusComplete, rspauthFor(payload, "", "hadoop", "abc"), true
 		}
 		return 0, nil, false
 	})
@@ -510,7 +517,7 @@ func TestDigestPrefersIntegrityWhenConfIsAlsoOffered(t *testing.T) {
 			if !strings.Contains(string(payload), "qop=auth-int") {
 				t.Errorf("chose something other than auth-int: %s", payload)
 			}
-			return saslStatusComplete, nil, true
+			return saslStatusComplete, rspauthFor(payload, "", "h", "abc"), true
 		}
 		return 0, nil, false
 	})
