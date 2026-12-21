@@ -6,14 +6,15 @@
 
 name: ci
 
-# A change to Markdown alone runs nothing: no check here reads it. A branch is
+# A change to Markdown alone runs no check (none reads it): the changes job
+# finds that and the other jobs skip. ci-required needs every job and is the
+# one status check branch protection requires: it passes only when each job
+# succeeded, or was skipped because the change was Markdown alone. A branch is
 # checked by its pull request, so a push runs CI only on main.
 on:
   push:
     branches: [main]
-    paths: ["**", "!**.md"]
   pull_request:
-    paths: ["**", "!**.md"]
 
 permissions:
   contents: read
@@ -23,7 +24,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Which files changed: code=false only when every changed file is one the
+  # old workflow-level paths filter left out (Markdown). Anything else,
+  # including a push with no usable base, gives code=true.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Classify the changed files
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          range=""
+          case "$EVENT" in
+            pull_request) range="$PR_BASE...$PR_HEAD" ;;
+            push)
+              if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
+                range="$PUSH_BEFORE..$PUSH_AFTER"
+              fi
+              ;;
+          esac
+          code=true
+          list="$RUNNER_TEMP/changed"
+          if [ -n "$range" ] && git diff --name-only --no-renames -z "$range" > "$list" && [ -s "$list" ]; then
+            code=false
+            while IFS= read -r -d '' f; do
+              printf '%s\n' "$f"
+              case "$f" in
+                *.md) ;;
+                *) code=true ;;
+              esac
+            done < "$list"
+          else
+            echo "no usable diff for $EVENT; running every job"
+          fi
+          echo "code=$code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: ci/check.sh
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -40,6 +96,8 @@ jobs:
 
   # The unit tests, natively on Windows.
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: unit tests (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 20
@@ -56,3 +114,26 @@ jobs:
 
       - name: go test
         run: go test -count=1 ./...
+
+  # The one check branch protection requires. It fails unless changes
+  # succeeded and every other job succeeded, or was skipped because the
+  # change was Markdown alone (code=false). Cancelled or failed always fails.
+  ci-required:
+    name: ci-required
+    needs: [changes, check, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed, or skipped for a Markdown-only change
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          printf '%s\n' "$NEEDS" | jq -e '
+            (.changes.outputs.code // "") as $code
+            | (.changes.result == "success")
+              and ($code == "true" or $code == "false")
+              and ([to_entries[] | select(.key != "changes") | .value.result
+                    | . == "success" or (. == "skipped" and $code == "false")] | all)'
