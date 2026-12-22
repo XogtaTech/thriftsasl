@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`main` is where fixes land. The current release is v1.0.2; fixes
+`main` is where fixes land. The current release is v1.1.0; fixes
 are released as tagged versions.
 
 ## Reporting a vulnerability
