@@ -7,10 +7,13 @@
 name: ci
 
 # A change to Markdown alone runs no check (none reads it): the changes job
-# finds that and the other jobs skip. ci-required needs every job and is the
-# one status check branch protection requires: it passes only when each job
-# succeeded, or was skipped because the change was Markdown alone. A branch is
-# checked by its pull request, so a push runs CI only on main.
+# finds that and the other jobs skip. ci-required needs every job of this
+# workflow: it passes only when each job succeeded, or was skipped because the
+# change was Markdown alone. Branch protection on main requires it and, beside
+# it, the six security-scan checks of security.yml (semgrep; gosec,
+# govulncheck; bandit, pip-audit; trivy, osv-scanner; checkov, hadolint,
+# shellcheck, actionlint; gitleaks). A branch is checked by its pull request,
+# so a push runs CI only on main.
 on:
   push:
     branches: [main]
@@ -115,7 +118,8 @@ jobs:
       - name: go test
         run: go test -count=1 ./...
 
-  # The one check branch protection requires. It fails unless changes
+  # This workflow's required check (branch protection also requires the six
+  # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
   # change was Markdown alone (code=false). Cancelled or failed always fails.
   ci-required:
